@@ -8,7 +8,9 @@
 
 FnVault 官方镜像 `ghcr.io/pexeer/fnvault:latest` 为 OCI 多架构镜像，自动支持 **`linux/amd64`** 与 **`linux/arm64`**。无论当前使用 x86 NAS 还是未来更换 ARM NAS，均使用完全相同的 `docker-compose.yml`。
 
-> **国内裸机免代理拉取提示**：如果重装系统后尚未配置代理、直连 `ghcr.io` 出现连接重置，可直接将镜像地址替换为南京大学开源镜像站的 GHCR 反代地址 `ghcr.nju.edu.cn/pexeer/fnvault:latest`（自动同步双架构）。
+> **国内网络拉取提示**：
+> - 若已在飞牛部署 Mihomo 代理，可在飞牛 **Docker → 镜像仓库 → 设置 → 代理设置** 中填入 `http://127.0.0.1:7890`（不代理域名填入 `localhost`、`127.0.0.1`、`docker.fnnas.com`），即可直接拉取官方 `ghcr.io/pexeer/fnvault:latest`；
+> - 若重装裸机时代理尚未部署，也可临时改用南京大学 GHCR 反代地址 `ghcr.nju.edu.cn/pexeer/fnvault:latest`。
 
 在飞牛 **Docker → Compose → 新增项目** 中粘贴以下配置：
 
@@ -80,13 +82,15 @@ services:
    - /vol2:/backups/vol2:rslave
    ```
    > **为什么必须加 `:rslave`？** 外置存储卷发生卸载/重新挂载时，`:rslave` 会将宿主机的挂载事件实时传播到容器内，防止容器持有失效挂载句柄。
-2. **防掉盘误写爆系统盘（重要！）**：
-   - 建议先在外置 RAID 卷内手动建好专属子目录（如 `/vol2/fnvault_repo`），不要直接把容器挂载点指向可能被清空的空目录根；
-   - 只有确认外置存储空间处于已挂载状态时才启用该节点或执行同步。
+2. **防掉盘误写爆系统盘（内置 `.fnvault_mount` 挂载哨兵保护）**：
+   - FnVault 为本地/外置磁盘节点内置了 **防外置盘掉线误写保护（`guard_unmounted = true`，新增本地节点默认勾选）**；
+   - 启用后，FnVault 在读写目录前会检查目标路径是否存在 `config.enc` 或 `.fnvault_mount` 哨兵文件；若外置 RAID 意外断电或拔出导致挂载点变为空目录，系统会**立刻拦截所有读写并报错（0 字节写入系统盘）**；
+   - 首次接入全新外置盘目录时，确认磁盘已挂载后在 Web 后台节点卡片点击一次 **「🛡️ 确认磁盘已挂载」** 写入 `.fnvault_mount` 即可。
 3. 在 FnVault Web 后台 → **存储节点** → **新增节点**：
    - **类型**：`本机目录 / 远程挂载 (local)`
    - **路径**：`/backups/vol2/fnvault_repo`
-   - **原子写入（`atomic_upload`）**：**建议开启**（本地 POSIX 文件系统通过写 `.tmp` + 原子 `rename` 避免意外断电产生半截坏包）
+   - **防外置盘掉线误写保护（`guard_unmounted`）**：默认开启
+   - **本地原子写入（`atomic_upload`）**：默认开启（本地 POSIX 文件系统通过写 `.tmp` + 原子 `rename` 避免意外断电产生半截坏包）
 4. **性能红利**：
    - 把外置 RAID 设为 **主副本（Primary）** 时，日常增量备份与 WebDAV 播放均走本机硬盘极速完成，随后后台同步将增量 Pack 扇出推送至各云盘；
    - 即使外置 RAID 仅作为冷备从节点（平时拔线存放，按月插盘同步），FnVault 的 `Read-Once Fan-Out` 在检测到外置 RAID 在线时，也会**自动优先从本机 RAID 读取 Pack** 来修复/补齐其他云盘，节省海量云盘下载流量。

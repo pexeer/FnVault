@@ -103,6 +103,7 @@ fn default_bootstrap_config(config_path: &PathBuf) -> AppConfig {
         max_retries: 8,
         atomic_upload: false,
         direct_no_proxy: false,
+        guard_unmounted: false,
     };
     let primary_target = RemoteTargetConfig::from_primary_backend(&backend);
     AppConfig {

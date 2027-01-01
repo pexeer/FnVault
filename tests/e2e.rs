@@ -30,6 +30,7 @@ fn make_test_config(src_dir: &TempDir, repo_dir: &TempDir, data_dir: &TempDir) -
         max_retries: 2,
         atomic_upload: false,
         direct_no_proxy: true,
+        guard_unmounted: false,
     };
     let primary = RemoteTargetConfig::from_primary_backend(&backend);
     AppConfig {
@@ -428,6 +429,7 @@ async fn test_single_vault_byte_identical_mirror_primary_switch_and_failover() {
         timeout_secs: 30,
         max_retries: 2,
         atomic_upload: false,
+        guard_unmounted: false,
     });
     let cfg_path = data_dir.path().join("config.toml");
     cfg.save(&cfg_path).unwrap();
@@ -604,6 +606,7 @@ async fn test_metadata_first_instant_switch_conflict_resolution_and_peer_healing
         timeout_secs: 30,
         max_retries: 2,
         atomic_upload: false,
+        guard_unmounted: false,
     });
     let cfg_path = data_dir.path().join("config.toml");
     cfg.save(&cfg_path).unwrap();
@@ -863,6 +866,7 @@ async fn test_three_cloud_read_once_fanout_and_pack_cache_zero_redownload() {
             timeout_secs: 30,
             max_retries: 2,
             atomic_upload: false,
+            guard_unmounted: false,
         });
     }
     let cfg_path = data_dir.path().join("config.toml");

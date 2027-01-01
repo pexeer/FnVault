@@ -323,6 +323,17 @@
           <div><label>WebDAV 密码（编辑时留空保持原值）</label><input id="tf-pass" type="password"></div>
         </div>
 
+        <div id="tf-local-options" class="hidden" style="margin-top:10px; display:flex; flex-direction:column; gap:8px;">
+          <label style="margin:0; display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--text);">
+            <input id="tf-guard-unmounted" type="checkbox" checked>
+            🛡️ 防外置盘掉线误写保护（未检测到 <code>.fnvault_mount</code> 或 <code>config.enc</code> 时拦截写入，防止外置 RAID 拔出写爆系统盘）
+          </label>
+          <label style="margin:0; display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--text);">
+            <input id="tf-atomic-upload" type="checkbox" checked>
+            ⚛️ 本地原子写入（先写临时文件再原子替换，防止外置硬盘意外断电损坏数据包）
+          </label>
+        </div>
+
         <div class="row" style="margin-top:12px; align-items:center;">
           <label style="margin:0; display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--text);">
             <input id="tf-enabled" type="checkbox" checked> 启用此存储后端（参与自动/手动增量备份）
@@ -710,8 +721,14 @@ function renderTargetCard(t, showEdit) {
     <div class="prog-track" style="height:6px; margin:2px 0 4px;">
       <div class="prog-fill" style="width:${Math.min(100, t.sync_percent || 0)}%"></div>
     </div>`;
+  const mountBadge = (t.kind === 'local' && t.guard_unmounted)
+    ? (t.mount_ready
+        ? ' <span class="badge badge-ok">🛡️ 挂载哨兵就绪</span>'
+        : ' <span class="badge badge-warn">⚠️ 磁盘未挂载/待确认</span>')
+    : '';
   const actions = showEdit ? `
     <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:4px;">
+      ${(t.kind === 'local' && t.guard_unmounted && !t.mount_ready) ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="markTargetMounted('${tid}','${tname}')">🛡️ 确认磁盘已挂载</button>` : ''}
       ${!fullData || !t.is_primary ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="syncMirror('${tid}',false)">🔁 补齐数据</button>` : ''}
       ${!t.is_primary ? `<button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="preflightSetPrimary('${tid}','${tname}')">⭐ 设为主副本</button>` : ''}
       ${t.is_primary && !t.online ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="reconnectVault()">🔄 重新连接</button>` : ''}
@@ -719,6 +736,7 @@ function renderTargetCard(t, showEdit) {
       ${!t.is_primary ? `<button class="btn btn-danger" style="padding:4px 10px; font-size:12px;" onclick="deleteTarget('${tid}','${tname}')">删除</button>` : ''}
     </div>` : `
     <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:2px;">
+      ${(t.kind === 'local' && t.guard_unmounted && !t.mount_ready) ? `<button class="btn btn-primary" style="padding:3px 9px; font-size:12px;" onclick="markTargetMounted('${tid}','${tname}')">🛡️ 确认磁盘已挂载</button>` : ''}
       ${!fullData ? `<button class="btn btn-primary" style="padding:3px 9px; font-size:12px;" onclick="syncMirror('${tid}',false)">🔁 补齐数据</button>` : ''}
       ${!t.is_primary ? `<button class="btn btn-secondary" style="padding:3px 9px; font-size:12px;" onclick="preflightSetPrimary('${tid}','${tname}')">⭐ 设为主副本</button>` : ''}
     </div>`;
@@ -728,7 +746,7 @@ function renderTargetCard(t, showEdit) {
         <b style="font-size:14px;">☁️ ${tname}</b>
         <span style="display:flex; gap:4px;">${roleBadge}${statusBadge}</span>
       </div>
-      <div>${kindBadge(t)}</div>
+      <div>${kindBadge(t)}${mountBadge}</div>
       <div style="font-size:12px; color:var(--muted); word-break:break-all;">地址：<code>${escHtml(t.url)}</code></div>
       <div style="font-size:12px; color:var(--muted);">${syncLine}</div>
       ${barHtml}
@@ -838,6 +856,8 @@ function openTargetForm() {
   $('tf-pass').value = '';
   $('tf-conc').value = '2';
   $('tf-enabled').checked = true;
+  $('tf-guard-unmounted').checked = true;
+  $('tf-atomic-upload').checked = true;
   applyTargetPreset('local');
   $('target-form-card').scrollIntoView({ behavior: 'smooth' });
 }
@@ -850,8 +870,12 @@ function closeTargetForm() {
 function applyTargetPreset(preset) {
   if (preset === 'local') {
     $('tf-kind').value = 'local';
-    if (!$('tf-id').value && !$('tf-name').value) $('tf-name').value = '远程挂载盘';
+    if (!$('tf-id').value && !$('tf-name').value) $('tf-name').value = '外置RAID/本地盘';
     $('tf-conc').value = '2';
+    if (!$('tf-id').value) {
+      $('tf-guard-unmounted').checked = true;
+      $('tf-atomic-upload').checked = true;
+    }
     updateTargetFormFields();
     loadRemotes('');
   } else {
@@ -866,10 +890,11 @@ function applyTargetPreset(preset) {
 function updateTargetFormFields() {
   const k = $('tf-kind').value;
   $('tf-local-picker').classList.toggle('hidden', k !== 'local');
+  $('tf-local-options').classList.toggle('hidden', k !== 'local');
   $('tf-webdav-fields').classList.toggle('hidden', k !== 'webdav');
   if (k === 'local') {
-    $('tf-url-label').textContent = '本机 / 远程挂载目录路径（例如 /remotes/xxx/fnvault_repo）';
-    $('tf-url').placeholder = '/remotes/xxx/fnvault_repo';
+    $('tf-url-label').textContent = '本机 / 外置 RAID 目录路径（例如 /remotes/vol2/fnvault_repo）';
+    $('tf-url').placeholder = '/remotes/vol2/fnvault_repo';
     loadRemotes('');
   } else {
     $('tf-url-label').textContent = '远程 WebDAV 地址（例如 http://127.0.0.1:5245/fnvault_repo）';
@@ -924,11 +949,14 @@ function editTarget(id) {
   $('tf-pass').value = '';
   $('tf-conc').value = String(raw.concurrency || 2);
   $('tf-enabled').checked = !!raw.enabled;
+  $('tf-guard-unmounted').checked = !!raw.guard_unmounted;
+  $('tf-atomic-upload').checked = !!raw.atomic_upload;
   updateTargetFormFields();
   $('target-form-card').scrollIntoView({ behavior: 'smooth' });
 }
 
 async function saveTarget() {
+  const isLocal = $('tf-kind').value === 'local';
   const payload = {
     id: $('tf-id').value.trim(),
     name: $('tf-name').value.trim(),
@@ -938,14 +966,29 @@ async function saveTarget() {
     password: $('tf-pass').value,
     enabled: $('tf-enabled').checked,
     concurrency: Math.max(1, parseInt($('tf-conc').value || '2', 10)),
+    guard_unmounted: isLocal ? $('tf-guard-unmounted').checked : false,
+    atomic_upload: isLocal ? $('tf-atomic-upload').checked : false,
   };
   try {
     await api('/api/targets', { method: 'POST', body: JSON.stringify(payload) });
     closeTargetForm();
-    showAlert('targets-msg', `存储后端「${payload.name}」已保存！如需将主仓库数据复制到此副本，请点击「🔁 立即同步副本」。`, true);
+    showAlert('targets-msg', `存储后端「${payload.name}」已保存！${isLocal && payload.guard_unmounted ? '若是全新外置磁盘目录，请点击卡片上的「🛡️ 确认磁盘已挂载」写入哨兵后再同步。' : '如需将主仓库数据复制到此副本，请点击「🔁 补齐数据」。'}`, true);
     await loadTargets();
   } catch (e) {
     showAlert('tf-msg', e.message);
+  }
+}
+
+async function markTargetMounted(id, name) {
+  if (!confirm(`请确认外置磁盘 / RAID「${name}」当前已正确接入并挂载！\n\n点击确定将在该备份目录写入 .fnvault_mount 哨兵文件，后续外置盘拔出时系统会自动拦截写入，防止写爆系统盘。`)) return;
+  const alertId = activeTab === 'targets' ? 'targets-msg' : 'dash-msg';
+  try {
+    const r = await api('/api/targets/' + encodeURIComponent(id) + '/mark-mounted', { method: 'POST' });
+    showAlert(alertId, r.message || `已确认「${name}」挂载点就绪`, true);
+    if (activeTab === 'targets') await loadTargets();
+    else await loadDashboard();
+  } catch (e) {
+    showAlert(alertId, e.message);
   }
 }
 

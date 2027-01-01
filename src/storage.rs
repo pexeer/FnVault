@@ -45,6 +45,7 @@ pub fn create_backend_with_logs(
         Ok(Arc::new(LocalFsBackend::new_with_options(
             PathBuf::from(local_path),
             cfg.atomic_upload,
+            cfg.guard_unmounted,
         )))
     } else if let Some(quark_root) = cfg.url.strip_prefix("quark://") {
         Ok(Arc::new(crate::quark::QuarkBackend::new(
@@ -680,10 +681,54 @@ fn parse_propfind_xml(xml: &str, request_url: &str) -> Result<Vec<RemoteEntry>> 
     Ok(entries)
 }
 
+/// Sentinel filename placed on mounted external disks / RAID volumes to prevent
+/// accidentally writing backups onto the system disk when the drive is unplugged.
+pub const MOUNT_SENTINEL_FILE: &str = ".fnvault_mount";
+
+/// Checks whether a local backup root has a valid mount sentinel (`.fnvault_mount` in `root`
+/// or `root.parent()`, OR an already initialized `config.enc` in `root`).
+pub fn is_local_mount_ready(root: &Path) -> bool {
+    if root.join("config.enc").is_file() || root.join(MOUNT_SENTINEL_FILE).is_file() {
+        return true;
+    }
+    if let Some(parent) = root.parent() {
+        if parent.join(MOUNT_SENTINEL_FILE).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Explicitly confirms that an external/local disk is mounted by writing `.fnvault_mount` inside `root`.
+/// Refuses to run if `root.parent()` does not already exist on disk.
+pub fn write_mount_sentinel(root: &Path) -> Result<PathBuf> {
+    if let Some(parent) = root.parent() {
+        if !parent.as_os_str().is_empty() && !parent.is_dir() {
+            return Err(VaultError::Storage(format!(
+                "上级目录 {} 不存在，请先确认外置磁盘/RAID 已正确挂载到容器后再标记哨兵",
+                parent.display()
+            )));
+        }
+    }
+    std::fs::create_dir_all(root).map_err(|e| {
+        VaultError::Storage(format!("创建本地备份目录 {} 失败: {}", root.display(), e))
+    })?;
+    let sentinel = root.join(MOUNT_SENTINEL_FILE);
+    let content = format!(
+        "fnvault-mount-sentinel\ncreated_at={}\nDo not delete: guards against writing to unmounted external disks.\n",
+        chrono::Utc::now().to_rfc3339()
+    );
+    std::fs::write(&sentinel, content).map_err(|e| {
+        VaultError::Storage(format!("写入挂载哨兵 {} 失败: {}", sentinel.display(), e))
+    })?;
+    Ok(sentinel)
+}
+
 /// Local / mounted filesystem backend (`file:///...`), compatible with local disks and FUSE mounts.
 pub struct LocalFsBackend {
     root: PathBuf,
     atomic_rename: bool,
+    guard_unmounted: bool,
 }
 
 impl LocalFsBackend {
@@ -691,13 +736,15 @@ impl LocalFsBackend {
         Self {
             root,
             atomic_rename: false,
+            guard_unmounted: false,
         }
     }
 
-    pub fn new_with_options(root: PathBuf, atomic_rename: bool) -> Self {
+    pub fn new_with_options(root: PathBuf, atomic_rename: bool, guard_unmounted: bool) -> Self {
         Self {
             root,
             atomic_rename,
+            guard_unmounted,
         }
     }
 
@@ -708,6 +755,25 @@ impl LocalFsBackend {
         } else {
             self.root.join(clean)
         }
+    }
+
+    async fn check_mount_guard(&self) -> Result<()> {
+        if !self.guard_unmounted {
+            return Ok(());
+        }
+        let root = self.root.clone();
+        let ready = tokio::task::spawn_blocking(move || is_local_mount_ready(&root))
+            .await
+            .map_err(|e| VaultError::Storage(format!("mount guard join error: {}", e)))?;
+        if !ready {
+            return Err(VaultError::Storage(format!(
+                "安全拦截：本地目录 {} 未检测到挂载哨兵（{} 或 config.enc），疑似外置磁盘/RAID 未挂载！为防止误写爆系统盘已中止访问。请确认外置盘已挂载后，在存储节点界面点击「确认磁盘已挂载」写入 {} 哨兵。",
+                self.root.display(),
+                MOUNT_SENTINEL_FILE,
+                MOUNT_SENTINEL_FILE
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -724,6 +790,7 @@ fn is_transient_fs_err(e: &std::io::Error) -> bool {
 #[async_trait]
 impl StorageBackend for LocalFsBackend {
     async fn ensure_dir(&self, rel_dir: &str) -> Result<()> {
+        self.check_mount_guard().await?;
         let p = self.resolve(rel_dir);
         for attempt in 1..=5usize {
             let p_c = p.clone();
@@ -748,6 +815,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn exists(&self, rel_path: &str) -> Result<bool> {
+        self.check_mount_guard().await?;
         let p = self.resolve(rel_path);
         tokio::task::spawn_blocking(move || p.try_exists())
             .await
@@ -756,6 +824,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn head_size(&self, rel_path: &str) -> Result<Option<u64>> {
+        self.check_mount_guard().await?;
         let p = self.resolve(rel_path);
         tokio::task::spawn_blocking(move || match std::fs::metadata(&p) {
             Ok(md) => Ok(Some(if md.is_dir() { 0 } else { md.len() })),
@@ -771,6 +840,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn get(&self, rel_path: &str) -> Result<Vec<u8>> {
+        self.check_mount_guard().await?;
         let p = self.resolve(rel_path);
         let rel = rel_path.to_string();
         tokio::task::spawn_blocking(move || match std::fs::read(&p) {
@@ -787,6 +857,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn get_range(&self, rel_path: &str, start: u64, len: u64) -> Result<Vec<u8>> {
+        self.check_mount_guard().await?;
         let p = self.resolve(rel_path);
         let rel = rel_path.to_string();
         tokio::task::spawn_blocking(move || {
@@ -814,6 +885,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn put(&self, rel_path: &str, data: Vec<u8>) -> Result<()> {
+        self.check_mount_guard().await?;
         let dst = self.resolve(rel_path);
         let atomic = self.atomic_rename;
         let data = Arc::new(data);
@@ -889,6 +961,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn move_file(&self, src_rel: &str, dst_rel: &str) -> Result<()> {
+        self.check_mount_guard().await?;
         let src = self.resolve(src_rel);
         let dst = self.resolve(dst_rel);
         let src_s = src_rel.to_string();
@@ -912,6 +985,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn delete(&self, rel_path: &str) -> Result<()> {
+        self.check_mount_guard().await?;
         let p = self.resolve(rel_path);
         tokio::task::spawn_blocking(move || match std::fs::remove_file(&p) {
             Ok(()) => Ok(()),
@@ -926,6 +1000,7 @@ impl StorageBackend for LocalFsBackend {
     }
 
     async fn list_dir(&self, rel_dir: &str) -> Result<Vec<RemoteEntry>> {
+        self.check_mount_guard().await?;
         let p = self.resolve(rel_dir);
         tokio::task::spawn_blocking(move || {
             let rd = match std::fs::read_dir(&p) {
@@ -1206,5 +1281,44 @@ impl StorageBackend for FailoverStorage {
     async fn ensure_dir(&self, rel_dir: &str) -> Result<()> {
         let primary = self.inner.read().await.primary.clone();
         primary.backend.ensure_dir(rel_dir).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_local_mount_guard_blocks_unmounted_writes_and_allows_after_sentinel() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_root = tmp.path().join("ext_raid_repo");
+        let backend = LocalFsBackend::new_with_options(repo_root.clone(), true, true);
+
+        // Before disk is mounted / marked, EVERY operation must be blocked and create 0 files/dirs
+        let err_put = backend.put("packs/a/b/test.pack", b"hello".to_vec()).await.unwrap_err();
+        assert!(err_put.to_string().contains("安全拦截"));
+        assert!(!repo_root.exists(), "must never create directories when unmounted");
+        assert!(backend.ensure_dir("packs").await.is_err());
+        assert!(backend.list_dir("packs").await.is_err());
+        assert!(backend.exists("config.enc").await.is_err());
+        assert!(!is_local_mount_ready(&repo_root));
+
+        // User confirms external RAID is mounted -> writes .fnvault_mount sentinel
+        let sentinel = write_mount_sentinel(&repo_root).unwrap();
+        assert!(sentinel.is_file());
+        assert!(is_local_mount_ready(&repo_root));
+
+        // Now all operations succeed cleanly (with atomic rename!)
+        backend.ensure_dir("packs/0/0").await.unwrap();
+        backend.put("packs/0/0/test.pack", b"encrypted-payload".to_vec()).await.unwrap();
+        assert_eq!(backend.get("packs/0/0/test.pack").await.unwrap(), b"encrypted-payload");
+        assert_eq!(backend.list_dir("packs/0/0").await.unwrap().len(), 1);
+
+        // Simulate external disk unplugged (sentinel disappears) -> immediately blocked again!
+        std::fs::remove_file(&sentinel).unwrap();
+        assert!(!is_local_mount_ready(&repo_root));
+        let err_after_unplug = backend.put("packs/0/0/second.pack", b"should-block".to_vec()).await.unwrap_err();
+        assert!(err_after_unplug.to_string().contains("安全拦截"));
+        assert!(!repo_root.join("packs/0/0/second.pack").exists());
     }
 }

@@ -277,6 +277,7 @@ pub fn build_ui_router(state: DaemonState) -> Router {
         .route("/api/targets", get(api_list_targets).post(api_upsert_target))
         .route("/api/targets/:id", delete(api_delete_target))
         .route("/api/targets/:id/sync", post(api_sync_target))
+        .route("/api/targets/:id/mark-mounted", post(api_mark_target_mounted))
         .route("/api/targets/:id/preflight-primary", get(api_preflight_primary))
         .route("/api/targets/:id/set-primary", post(api_set_primary_target))
         .route("/api/fs/list", get(api_fs_list))
@@ -694,6 +695,11 @@ fn build_targets_summary(
         } else {
             (synced_packs as f64 / total_packs as f64) * 100.0
         };
+        let mount_ready = if t.kind == "local" {
+            Some(crate::storage::is_local_mount_ready(std::path::Path::new(&t.url)))
+        } else {
+            None
+        };
         list.push(serde_json::json!({
             "id": t.id,
             "name": t.name,
@@ -703,6 +709,9 @@ fn build_targets_summary(
             "url": t.url,
             "enabled": t.enabled,
             "concurrency": t.concurrency,
+            "atomic_upload": t.atomic_upload,
+            "guard_unmounted": t.guard_unmounted,
+            "mount_ready": mount_ready,
             "online": if is_primary { vault_online } else { true },
             "synced_packs": synced_packs,
             "total_packs": total_packs,
@@ -925,6 +934,58 @@ async fn api_upsert_target(
     ));
 
     Json(serde_json::json!({"ok": true, "id": req.id})).into_response()
+}
+
+async fn api_mark_target_mounted(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !state.verify_session(&headers) {
+        return unauthorized();
+    }
+    let cfg = state.config.read().await.clone();
+    let Some(target) = cfg.backends.iter().find(|b| b.id == id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "未找到该存储节点"})),
+        )
+            .into_response();
+    };
+    if target.kind != "local" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "仅本地目录 / 外置磁盘节点需要写入挂载哨兵"})),
+        )
+            .into_response();
+    }
+    let root = std::path::PathBuf::from(target.url.strip_prefix("file://").unwrap_or(&target.url));
+    let res = tokio::task::spawn_blocking(move || crate::storage::write_mount_sentinel(&root)).await;
+    match res {
+        Ok(Ok(sentinel)) => {
+            state.logs.info(format!(
+                "已为本地存储节点「{}」写入挂载哨兵 {}",
+                target.name,
+                sentinel.display()
+            ));
+            Json(serde_json::json!({
+                "ok": true,
+                "sentinel": sentinel.to_string_lossy(),
+                "message": format!("已确认外置盘/目录就绪，哨兵文件已写入：{}", sentinel.display())
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("写入哨兵任务失败: {}", e)})),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_preflight_primary(

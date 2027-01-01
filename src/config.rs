@@ -56,6 +56,10 @@ pub struct RemoteTargetConfig {
     pub max_retries: usize,
     #[serde(default = "default_false")]
     pub atomic_upload: bool,
+    /// For "local" targets: require `.fnvault_mount` or `config.enc` to exist before any access/write,
+    /// preventing accidental writes to the NAS system disk if an external RAID/USB drive is unplugged.
+    #[serde(default = "default_false")]
+    pub guard_unmounted: bool,
 }
 
 impl RemoteTargetConfig {
@@ -87,6 +91,7 @@ impl RemoteTargetConfig {
             timeout_secs: b.timeout_secs,
             max_retries: b.max_retries,
             atomic_upload: b.atomic_upload,
+            guard_unmounted: b.guard_unmounted,
         }
     }
 
@@ -121,6 +126,7 @@ impl RemoteTargetConfig {
             max_retries: self.max_retries.max(3),
             atomic_upload: self.atomic_upload,
             direct_no_proxy: self.direct_no_proxy || self.kind == "quark",
+            guard_unmounted: self.guard_unmounted,
         }
     }
 }
@@ -167,6 +173,9 @@ pub struct BackendConfig {
     /// Force bypassing HTTP(S)_PROXY
     #[serde(default)]
     pub direct_no_proxy: bool,
+    /// For `file://` local targets: block access/writes unless `.fnvault_mount` or `config.enc` exists
+    #[serde(default = "default_false")]
+    pub guard_unmounted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
