@@ -13,11 +13,67 @@ pub const PACK_HEADER_LEN: usize = 40; // 4 magic + 1 ver + 3 reserved + 32 pack
 
 /// Extensions known to be already compressed; skip Zstd to save CPU on NAS media files
 const INCOMPRESSIBLE_EXTS: &[&str] = &[
-    "mp4", "mkv", "mov", "avi", "wmv", "webm", "m4v", "ts", "flv", "mpg", "mpeg",
-    "jpg", "jpeg", "heic", "heif", "png", "webp", "gif", "avif", "jxl",
-    "zip", "7z", "rar", "gz", "tgz", "bz2", "xz", "zst", "lz4", "br", "dmg", "pkg",
-    "mp3", "aac", "m4a", "flac", "ogg", "opus", "wma",
+    "mp4", "mkv", "mov", "avi", "wmv", "webm", "m4v", "ts", "m2ts", "flv", "mpg", "mpeg", "3gp",
+    "rmvb", "vob", "jpg", "jpeg", "heic", "heif", "png", "webp", "gif", "avif", "jxl", "zip", "7z",
+    "rar", "gz", "tgz", "bz2", "xz", "zst", "lz4", "br", "dmg", "pkg", "apk", "ipa", "deb", "rpm",
+    "whl", "jar", "epub", "docx", "xlsx", "pptx", "mp3", "aac", "m4a", "flac", "ogg", "opus", "wma",
 ];
+
+/// Consecutive incompressible chunks needed to trip the per-file compression circuit breaker
+const INCOMPRESSIBLE_STREAK_TRIP: u8 = 2;
+/// Number of chunks to bypass Zstd after tripping before probing 1 chunk again (32 * 4 MiB = 128 MiB)
+const PROBE_SKIP_CHUNKS: u32 = 32;
+
+/// Per-file adaptive compression policy:
+/// 1. Known compressed extensions (images, videos, audio, archives) bypass Zstd immediately.
+/// 2. Unknown extensions attempt Zstd per chunk; after 2 consecutive incompressible chunks (<5% saving),
+///    bypass Zstd for the next 32 chunks (128 MiB), then probe 1 chunk so mixed archives (e.g. `.tar`)
+///    can still resume compression if compressible regions appear later.
+#[derive(Debug, Clone)]
+pub struct FileCompressionPolicy {
+    permanently_skip: bool,
+    incompressible_streak: u8,
+    skip_remaining: u32,
+}
+
+impl FileCompressionPolicy {
+    pub fn for_filename(name: &str) -> Self {
+        Self {
+            permanently_skip: is_incompressible_filename(name),
+            incompressible_streak: 0,
+            skip_remaining: 0,
+        }
+    }
+
+    pub fn should_skip_next(&mut self, chunk_len: usize) -> bool {
+        if self.permanently_skip || chunk_len < 128 {
+            return true;
+        }
+        if self.skip_remaining > 0 {
+            self.skip_remaining -= 1;
+            return true;
+        }
+        false
+    }
+
+    pub fn record_attempt(&mut self, used: CompressionAlgo) {
+        if self.permanently_skip {
+            return;
+        }
+        match used {
+            CompressionAlgo::Zstd => {
+                self.incompressible_streak = 0;
+                self.skip_remaining = 0;
+            }
+            CompressionAlgo::None => {
+                self.incompressible_streak = self.incompressible_streak.saturating_add(1);
+                if self.incompressible_streak >= INCOMPRESSIBLE_STREAK_TRIP {
+                    self.skip_remaining = PROBE_SKIP_CHUNKS;
+                }
+            }
+        }
+    }
+}
 
 pub fn is_incompressible_filename(name: &str) -> bool {
     if let Some((_, ext)) = name.rsplit_once('.') {
@@ -330,5 +386,36 @@ mod tests {
         assert_eq!(footer.entries.len(), 2);
         assert_eq!(footer.entries[0].chunk_id, id1);
         assert_eq!(footer.entries[1].chunk_id, id2);
+    }
+
+    #[test]
+    fn test_file_compression_policy_circuit_breaker_and_recovery() {
+        // Known media extension skips immediately
+        let mut media = FileCompressionPolicy::for_filename("holiday.MOV");
+        assert!(media.should_skip_next(4 * 1024 * 1024));
+        assert!(media.should_skip_next(4 * 1024 * 1024));
+
+        // Unknown extension attempts first 2 chunks; when both fail to compress, skips next 32 chunks
+        let mut unknown = FileCompressionPolicy::for_filename("archive.bin");
+        assert!(!unknown.should_skip_next(4 * 1024 * 1024));
+        unknown.record_attempt(CompressionAlgo::None);
+        assert!(!unknown.should_skip_next(4 * 1024 * 1024));
+        unknown.record_attempt(CompressionAlgo::None);
+
+        // Next 32 chunks must be bypassed without attempting Zstd
+        for _ in 0..PROBE_SKIP_CHUNKS {
+            assert!(unknown.should_skip_next(4 * 1024 * 1024));
+        }
+        // 33rd chunk is probed
+        assert!(!unknown.should_skip_next(4 * 1024 * 1024));
+        // If probe is still incompressible, immediately skips another 32 chunks
+        unknown.record_attempt(CompressionAlgo::None);
+        for _ in 0..PROBE_SKIP_CHUNKS {
+            assert!(unknown.should_skip_next(4 * 1024 * 1024));
+        }
+        // Next probe finds compressible data -> immediately resets circuit breaker
+        assert!(!unknown.should_skip_next(4 * 1024 * 1024));
+        unknown.record_attempt(CompressionAlgo::Zstd);
+        assert!(!unknown.should_skip_next(4 * 1024 * 1024));
     }
 }

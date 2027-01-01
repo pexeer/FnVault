@@ -2,13 +2,13 @@ use crate::config::AppConfig;
 use crate::db::StatCacheRecord;
 use crate::error::{Result, VaultError};
 use crate::mirror::HotMirrorTarget;
-use crate::pack::{is_incompressible_filename, PackBuilder};
+use crate::pack::{FileCompressionPolicy, PackBuilder};
 use crate::pack_cache::PackCache;
 use crate::progress::{LogBus, TaskMonitor};
 use crate::repo::{pack_rel_path, Repository};
 use crate::types::{
-    hex_id, BlobType, ChunkRef, EntryKind, Hash32, IndexedPack, Snapshot, SnapshotStats, TreeBlob,
-    TreeEntry, FORMAT_VERSION,
+    hex_id, BlobType, ChunkRef, CompressionAlgo, EntryKind, Hash32, IndexedPack, Snapshot,
+    SnapshotStats, TreeBlob, TreeEntry, FORMAT_VERSION,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::collections::{BTreeMap, HashSet};
@@ -176,9 +176,9 @@ impl PackPipeline {
         raw: &[u8],
         skip_compress_hint: bool,
         stats: &SnapshotStats,
-    ) -> Result<()> {
+    ) -> Result<CompressionAlgo> {
         if self.has_chunk(&chunk_id)? {
-            return Ok(());
+            return Ok(CompressionAlgo::None);
         }
         self.pending_chunks.insert(chunk_id);
         self.new_chunks += 1;
@@ -186,7 +186,7 @@ impl PackPipeline {
 
         if self.dry_run {
             self.confirmed_uploaded_raw_bytes += raw.len() as u64;
-            return Ok(());
+            return Ok(CompressionAlgo::None);
         }
 
         if self.current.is_none() {
@@ -195,13 +195,15 @@ impl PackPipeline {
         }
         let pb = self.current.as_mut().unwrap();
         let entry = pb.add_chunk(chunk_id, blob_type, raw, skip_compress_hint, self.zstd_level)?;
+        let used_comp =
+            CompressionAlgo::from_u8(entry.compression).unwrap_or(CompressionAlgo::None);
         self.new_stored_bytes += entry.cipher_len as u64;
         self.current_raw_bytes += raw.len() as u64;
 
         if pb.current_size() >= self.pack_target_size {
             self.flush_current_pack(stats).await?;
         }
-        Ok(())
+        Ok(used_comp)
     }
 
     async fn flush_current_pack(&mut self, stats: &SnapshotStats) -> Result<()> {
@@ -1108,7 +1110,7 @@ async fn process_file(
         }
     };
 
-    let skip_compress = is_incompressible_filename(name);
+    let mut comp_policy = FileCompressionPolicy::for_filename(name);
     let mut file_hasher = repo.keys.new_keyed_hasher();
     let mut chunks: Vec<ChunkRef> = Vec::new();
     let mut buf = vec![0u8; chunk_size.min(size as usize).max(64 * 1024)];
@@ -1133,9 +1135,13 @@ async fn process_file(
             pipeline.deduped_work_bytes += n as u64;
         } else {
             had_new_chunk = true;
-            pipeline
+            let skip_compress = comp_policy.should_skip_next(slice.len());
+            let used_comp = pipeline
                 .add_new_chunk(chunk_id, BlobType::Data, slice, skip_compress, stats)
                 .await?;
+            if !skip_compress {
+                comp_policy.record_attempt(used_comp);
+            }
         }
         chunks.push(ChunkRef {
             chunk_id,
