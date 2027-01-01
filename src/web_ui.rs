@@ -291,6 +291,7 @@ pub fn build_ui_router(state: DaemonState) -> Router {
         .route("/api/actions/verify", post(api_action_verify))
         .route("/api/actions/sync", post(api_action_sync))
         .route("/api/actions/reconnect", post(api_action_reconnect))
+        .route("/api/actions/init-primary", post(api_action_init_primary))
         .route("/api/actions/cancel", post(api_action_cancel))
         .route("/api/logs", get(api_logs))
         .with_state(state)
@@ -1608,6 +1609,138 @@ async fn api_action_reconnect(State(state): State<DaemonState>, headers: HeaderM
         )
             .into_response(),
     }
+}
+
+async fn api_action_init_primary(State(state): State<DaemonState>, headers: HeaderMap) -> Response {
+    if !state.verify_session(&headers) {
+        return unauthorized();
+    }
+    let Some(pw) = state.master_password.read().await.clone() else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "请先重新输入主密码登录"})),
+        )
+            .into_response();
+    };
+    if state.op_running.try_lock().is_err() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "已有任务正在运行中，请等待完成或先停止"})),
+        )
+            .into_response();
+    }
+
+    let cfg = state.config.read().await.clone();
+    let (primary_nb, mirrors) = match DaemonState::build_topology(&cfg, Some(state.logs.clone())) {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": format!("无法构建主存储连接: {}", e)})),
+            )
+                .into_response();
+        }
+    };
+
+    // Safety guard: refuse to overwrite if config.enc already exists on primary!
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        primary_nb.backend.exists("config.enc"),
+    )
+    .await
+    {
+        Ok(Ok(true)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": "当前主存储已存在 config.enc 仓库，为防覆盖已有备份已拒绝初始化！请点击「🔄 重新连接主存储」。"})),
+            )
+                .into_response();
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(e)) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"error": format!("无法访问当前主存储（{}），请确认网盘网关/挂载目录正常后再初始化", e)})),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({"error": "连接主存储检查超时（15秒无响应），请检查网络或代理"})),
+            )
+                .into_response();
+        }
+    }
+
+    let primary_name = primary_nb.name.clone();
+    let primary_url = cfg
+        .primary_target()
+        .map(|t| t.url.clone())
+        .unwrap_or_else(|| cfg.backend.url.clone());
+
+    state.monitor.start_task(
+        "init",
+        &format!("在主存储「{}」初始化全新加密仓库 (16×16)", primary_name),
+        "items",
+        277,
+    );
+    state.logs.info(format!(
+        "开始在主存储「{}」（{}）初始化全新加密仓库（保留现有源目录与节点配置，自动重置本地旧缓存）...",
+        primary_name, primary_url
+    ));
+
+    let st = state.clone();
+    let primary_name_task = primary_name.clone();
+    tokio::spawn(async move {
+        let _guard = st.op_running.lock().await;
+        // Release any stale repo handles before wiping local stale state.db & caches
+        *st.repo.write().await = None;
+        st.sync_webdav_repo().await;
+
+        let db_path = cfg.db_path();
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+        let _ = std::fs::remove_file(DaemonState::cached_repo_config_path(&cfg));
+        let _ = std::fs::remove_dir_all(cfg.chunk_cache_dir());
+        let _ = std::fs::remove_dir_all(cfg.pack_cache_dir());
+
+        let fs = FailoverStorage::new(primary_nb, mirrors, Some(st.logs.clone()));
+        match Repository::init_with_backend(
+            &cfg,
+            fs.clone(),
+            &pw,
+            Some(st.monitor.clone()),
+            Some(st.logs.clone()),
+        )
+        .await
+        {
+            Ok(repo) => {
+                let repo = Arc::new(repo);
+                let rc = repo.current_repo_config().await;
+                DaemonState::save_cached_repo_config(&cfg, &rc);
+                fs.attach_db(repo.db.clone()).await;
+                *st.failover.write().await = Some(fs);
+                *st.repo.write().await = Some(repo);
+                st.sync_webdav_repo().await;
+                st.monitor.finish_ok(format!(
+                    "主存储「{}」全新加密仓库与 16×16 目录初始化完成！已恢复在线模式，可立即开始增量备份。",
+                    primary_name_task
+                ));
+            }
+            Err(e) => {
+                st.logs.error(format!("初始化主存储失败: {}", e));
+                st.monitor.finish_err(e.to_string());
+            }
+        }
+    });
+
+    Json(serde_json::json!({
+        "ok": true,
+        "message": format!("已启动在主存储「{}」初始化全新加密仓库（含 16×16 目录），请在下方实时进度条查看进展", primary_name)
+    }))
+    .into_response()
 }
 
 async fn api_get_config(State(state): State<DaemonState>, headers: HeaderMap) -> Response {

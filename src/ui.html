@@ -175,7 +175,10 @@
           <div style="font-size:13px; color:#fde68a;">
             ⚠️ <b>当前处于本地缓存离线登录模式</b>：存储后端暂时无法连接。您仍可查看<b>详细运行日志</b>、修改配置或切换主存储后端。
           </div>
-          <button class="btn btn-primary" style="padding:6px 12px; font-size:13px;" onclick="reconnectVault()">🔄 重新连接主存储</button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="btn btn-primary" style="padding:6px 12px; font-size:13px;" onclick="reconnectVault()">🔄 重新连接主存储</button>
+            <button class="btn btn-secondary" style="padding:6px 12px; font-size:13px;" onclick="initPrimaryVault()">🆕 在主存储初始化新仓库</button>
+          </div>
         </div>
       </div>
 
@@ -352,7 +355,10 @@
     <div id="pane-cfg" class="hidden">
       <div class="card">
         <h3>📂 选择需要备份的 NAS 用户与目录</h3>
-        <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">浏览宿主机只读挂载的源目录（<code>/source</code>，按飞牛用户名分目录存放，如 <code>p/</code>、<code>b/</code>），可直接勾选整个用户目录或进入用户目录细选子文件夹，备份和 WebDAV 中将自动按 <code>用户名/目录名</code> 结构组织：</div>
+        <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">
+          • <b>勾选左侧复选框</b>：备份<b>整个目录及其下全部子文件</b>（排除规则中的临时/缓存文件会自动跳过）；<br>
+          • <b>点击文件夹名称</b>：进入目录内部，精细勾选其中部分子目录（如只备 <code>p/Photos</code>、<code>p/Video</code>）；修改后请点击页面底部「💾 保存全部配置」生效。
+        </div>
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
           <div>当前路径：<code id="fs-cur">/source</code></div>
           <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" id="fs-up" onclick="fsGoParent()">⬆ 上级目录</button>
@@ -731,7 +737,7 @@ function renderTargetCard(t, showEdit) {
       ${(t.kind === 'local' && t.guard_unmounted && !t.mount_ready) ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="markTargetMounted('${tid}','${tname}')">🛡️ 确认磁盘已挂载</button>` : ''}
       ${!fullData || !t.is_primary ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="syncMirror('${tid}',false)">🔁 补齐数据</button>` : ''}
       ${!t.is_primary ? `<button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="preflightSetPrimary('${tid}','${tname}')">⭐ 设为主副本</button>` : ''}
-      ${t.is_primary && !t.online ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="reconnectVault()">🔄 重新连接</button>` : ''}
+      ${t.is_primary && !t.online ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="reconnectVault()">🔄 重新连接</button><button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="initPrimaryVault()">🆕 初始化新仓库</button>` : ''}
       <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="editTarget('${tid}')">✎ 编辑</button>
       ${!t.is_primary ? `<button class="btn btn-danger" style="padding:4px 10px; font-size:12px;" onclick="deleteTarget('${tid}','${tname}')">删除</button>` : ''}
     </div>` : `
@@ -830,6 +836,19 @@ async function reconnectVault() {
     if (activeTab === 'targets') await loadTargets();
   } catch (e) {
     showAlert(activeTab === 'targets' ? 'targets-msg' : 'dash-msg', e.message);
+  }
+}
+
+async function initPrimaryVault() {
+  if (!confirm('确认要在当前主存储上初始化一个全新的加密仓库吗？\n\n• 会使用当前登录的主密码在主存储创建全新 config.enc 与 16×16 分片目录\n• 会自动清理本地陈旧的 state.db 与读取缓存（保留已配置的源目录、定时策略和存储节点列表）\n• 若主存储中实际已存在 config.enc，后端会自动拒绝覆盖以保护已有备份')) return;
+  const alertId = activeTab === 'targets' ? 'targets-msg' : 'dash-msg';
+  try {
+    const r = await api('/api/actions/init-primary', { method: 'POST' });
+    showAlert(alertId, r.message || '已启动全新仓库初始化任务', true);
+    switchTab('dash');
+    await loadDashboard();
+  } catch (e) {
+    showAlert(alertId, e.message);
   }
 }
 
@@ -1170,27 +1189,52 @@ async function loadFs(path) {
   $('fs-up').disabled = !fsParent;
   const rootPrefix = (d.root || '/source').replace(/\/+$/, '') + '/';
   const chosen = new Set(selectedSources.map(s => s.path));
-  $('cfg-fs').innerHTML = d.items.filter(i => i.is_dir).map(i => {
+  const dirs = d.items.filter(i => i.is_dir);
+  $('cfg-fs').innerHTML = dirs.map((i, idx) => {
     const relName = i.path.startsWith(rootPrefix) ? i.path.slice(rootPrefix.length) : i.name;
     const nameEsc = relName.replace(/'/g, "\\'");
     const pathEsc = i.path.replace(/'/g, "\\'");
+    const exact = chosen.has(i.path);
+    const coveredByParent = selectedSources.find(s => i.path.startsWith(s.path.replace(/\/+$/, '') + '/'));
+    const childSelectedCount = selectedSources.filter(s => s.path.startsWith(i.path.replace(/\/+$/, '') + '/')).length;
+    let statusHtml = `<span style="color:var(--muted); font-size:12px;">备份路径：<code>${escHtml(relName)}</code></span>`;
+    if (exact) {
+      statusHtml = `<span class="badge badge-ok">整目录全量备份</span> <span style="color:var(--muted); font-size:12px;"><code>${escHtml(relName)}</code></span>`;
+    } else if (coveredByParent) {
+      statusHtml = `<span class="badge badge-info">已含于父目录 ${escHtml(coveredByParent.name)}</span>`;
+    } else if (childSelectedCount > 0) {
+      statusHtml = `<span class="badge badge-info">已选 ${childSelectedCount} 个子目录</span> <span style="color:var(--muted); font-size:12px;">点左侧目录名可调整</span>`;
+    }
     return `
     <div class="fs-item">
       <div style="display:flex; align-items:center; gap:8px;">
-        <input type="checkbox" ${chosen.has(i.path)?'checked':''} onchange="toggleSrc('${nameEsc}','${pathEsc}',this.checked)">
+        <input id="fs-cb-${idx}" type="checkbox" ${exact || coveredByParent ? 'checked' : ''} ${coveredByParent ? 'disabled title="父目录已勾选整目录备份"' : ''} onchange="toggleSrc('${nameEsc}','${pathEsc}',this.checked)">
         <a href="javascript:void(0)" onclick="loadFs('${pathEsc}')">📁 ${escHtml(i.name)}</a>
       </div>
-      <span style="color:var(--muted); font-size:12px;">备份路径：<code>${escHtml(relName)}</code></span>
+      <div>${statusHtml}</div>
     </div>`;
   }).join('') || '<div style="color:var(--muted); padding:8px;">此目录下无子文件夹</div>';
+  // Mark partially-selected parent folders with indeterminate checkbox state
+  dirs.forEach((i, idx) => {
+    const exact = chosen.has(i.path);
+    const childCount = selectedSources.filter(s => s.path.startsWith(i.path.replace(/\/+$/, '') + '/')).length;
+    const cb = $('fs-cb-' + idx);
+    if (cb && !exact && childCount > 0) cb.indeterminate = true;
+  });
 }
 
 function fsGoParent() { if (fsParent) loadFs(fsParent); }
 
 function toggleSrc(name, path, checked) {
+  const norm = path.replace(/\/+$/, '');
   selectedSources = selectedSources.filter(s => s.path !== path);
-  if (checked) selectedSources.push({ name, path });
+  if (checked) {
+    // Remove redundant child selections already covered by selecting this whole parent folder
+    selectedSources = selectedSources.filter(s => !s.path.startsWith(norm + '/'));
+    selectedSources.push({ name, path });
+  }
   renderSelectedSources();
+  if ($('fs-cur').textContent) loadFs($('fs-cur').textContent);
 }
 
 function renderSelectedSources() {
