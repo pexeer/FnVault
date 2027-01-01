@@ -1,0 +1,12 @@
+target/
+dist/
+data/
+.git/
+.github/
+deploy/
+*.tar
+*.tar.gz
+*.db
+*.db-*
+config.toml
+.DS_Store

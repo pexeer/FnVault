@@ -1,0 +1,106 @@
+# FnVault 配置示例（通常由 Web 后台主界面自动生成和维护）
+
+# 当前负责元数据的主副本 ID（可秒级切换至任意其他节点）
+primary_target_id = "primary"
+
+[backend]
+# 兼容主后端地址（远程 WebDAV 或 file:///path/to/local_dir）
+url = "http://127.0.0.1:5244/dav/cloud1/fnvault_repo"
+username = "webdav_user"
+password = "CHANGE_ME_WEBDAV_PASSWORD"
+concurrency = 3
+timeout_secs = 300
+max_retries = 5
+atomic_upload = false
+
+# 单一逻辑保险库的多节点存储池（支持 webdav 与 local）
+[[backends]]
+id = "primary"
+name = "CloudA"
+enabled = true
+kind = "webdav"
+url = "http://127.0.0.1:5244/dav/cloud1/fnvault_repo"
+username = "webdav_user"
+password = "CHANGE_ME_WEBDAV_PASSWORD"
+concurrency = 3
+timeout_secs = 300
+max_retries = 5
+atomic_upload = false
+
+# 可选：增加第二个云盘副本实现多云冗余
+# [[backends]]
+# id = "cloud_b"
+# name = "CloudB"
+# enabled = true
+# kind = "webdav"
+# url = "http://127.0.0.1:5244/dav/cloud2/fnvault_repo"
+# username = "webdav_user"
+# password = "CHANGE_ME_WEBDAV_PASSWORD"
+# concurrency = 3
+# timeout_secs = 300
+# max_retries = 5
+# atomic_upload = false
+
+[backup]
+# 4 MiB 分块（支持视频随机 Range Seek）
+chunk_size = 4194304
+# 64 MiB 聚合大块（云端只见密文大块，避开网盘小文件限速）
+pack_target_size = 67108864
+zstd_level = 3
+checkpoint_packs = 16
+hostname = "nas"
+excludes = [
+  ".@#local",
+  ".@#local/**",
+  "@eaDir",
+  "@eaDir/**",
+  "#recycle",
+  "#recycle/**",
+  ".Trash*",
+  ".DS_Store",
+  "Thumbs.db",
+  "*.tmp",
+  "*.part",
+  "*.crdownload",
+  "docker/fnvault",
+  "docker/fnvault/**",
+]
+
+# 在 Web 后台可可视化勾选多用户目录，也可手动增删：
+# [[backup.sources]]
+# name = "user1/Photos"
+# path = "/users/user1/Photos"
+#
+# [[backup.sources]]
+# name = "user2"
+# path = "/users/user2"
+
+[local]
+data_dir = "/data"
+read_cache_max_mb = 2048
+mem_cache_chunks = 32
+pack_cache_max_mb = 4096
+
+[webdav_server]
+enabled = true
+listen_addr = "127.0.0.1:5246"
+username = "fnvault"
+password = "CHANGE_ME_READONLY_WEBDAV_PASSWORD"
+refresh_interval_secs = 60
+
+[web_ui]
+listen_addr = "[::]:8090"
+source_root = "/users"
+
+[retention]
+keep_last = 3
+keep_daily = 7
+keep_weekly = 4
+keep_monthly = 6
+repack_dead_ratio = 0.4
+
+[schedule]
+# 每天凌晨 03:00 自动增量备份（支持每日/每周/每月定时配置）
+backup_cron = "0 0 3 * * *"
+gc_cron = ""
+backup_on_start = false

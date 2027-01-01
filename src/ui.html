@@ -1,0 +1,1229 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FnVault — 飞牛加密增量备份控制台</title>
+<style>
+  :root {
+    --bg: #0f172a; --card: #1e293b; --card2: #263348; --border: #334155;
+    --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --accent-dark: #0284c7;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+  a { color: var(--accent); text-decoration: none; }
+  .center-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .auth-card { width: 100%; max-width: 620px; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,.45); }
+  .logo { font-size: 22px; font-weight: 700; display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .sub { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 5px; }
+  input[type=text], input[type=password], input[type=number], input[type=time], textarea, select {
+    width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); font-size: 14px; outline: none;
+  }
+  input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 16px; border-radius: 8px; border: none; cursor: pointer; font-size: 14px; font-weight: 600; transition: .15s; }
+  .btn-primary { background: var(--accent); color: #082f49; }
+  .btn-primary:hover { background: #7dd3fc; }
+  .btn-secondary { background: var(--card2); color: var(--text); border: 1px solid var(--border); }
+  .btn-secondary:hover { border-color: var(--accent); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .alert { padding: 10px 12px; border-radius: 8px; margin-top: 12px; font-size: 13px; display: none; }
+  .alert.err { display: block; background: rgba(239,68,68,.15); border: 1px solid rgba(239,68,68,.4); color: #fecaca; }
+  .alert.ok { display: block; background: rgba(34,197,94,.15); border: 1px solid rgba(34,197,94,.4); color: #bbf7d0; }
+  .topbar { background: var(--card); border-bottom: 1px solid var(--border); padding: 12px 24px; display: flex; align-items: center; justify-content: space-between; position: sticky; top: 0; z-index: 10; }
+  .nav { display: flex; gap: 8px; }
+  .nav button { background: transparent; color: var(--muted); border: none; padding: 7px 14px; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 500; }
+  .nav button.active { background: var(--card2); color: var(--accent); }
+  .container { max-width: 1120px; margin: 24px auto; padding: 0 20px 60px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .card h3 { margin: 0 0 12px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; }
+  .stat-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+  .stat-label { font-size: 12px; color: var(--muted); }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 99px; font-size: 12px; font-weight: 600; }
+  .badge-ok { background: rgba(34,197,94,.18); color: #86efac; }
+  .badge-warn { background: rgba(245,158,11,.18); color: #fde68a; }
+  .badge-info { background: rgba(56,189,248,.18); color: #7dd3fc; }
+  .badge-muted { background: rgba(148,163,184,.18); color: #cbd5e1; }
+  .target-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; }
+  .target-card { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .target-card.enabled { border-color: rgba(56,189,248,.45); }
+  .preset-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .btn-danger { background: rgba(239,68,68,.16); color: #fca5a5; border: 1px solid rgba(239,68,68,.4); }
+  .btn-danger:hover { background: rgba(239,68,68,.28); }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .row > * { flex: 1; min-width: 180px; }
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .fs-box { max-height: 260px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); padding: 8px; }
+  .fs-item { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-radius: 6px; font-size: 13px; }
+  .fs-item:hover { background: var(--card2); }
+  .log-box { background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; max-height: 480px; overflow-y: auto; color: #cbd5e1; }
+  .log-line { padding: 2px 0; border-bottom: 1px solid rgba(51,65,85,.25); word-break: break-all; }
+  .log-ts { color: #64748b; margin-right: 6px; }
+  .log-INFO { color: #38bdf8; font-weight: 600; margin-right: 6px; }
+  .log-WARN { color: #fbbf24; font-weight: 600; margin-right: 6px; }
+  .log-ERROR { color: #f87171; font-weight: 600; margin-right: 6px; }
+  .prog-track { width: 100%; height: 12px; background: #020617; border-radius: 99px; overflow: hidden; border: 1px solid var(--border); margin: 10px 0 12px; }
+  .prog-fill { height: 100%; background: linear-gradient(90deg, #0284c7, #38bdf8, #22c55e); transition: width .35s ease; border-radius: 99px; }
+  .hidden { display: none !important; }
+  .tag-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .tag { background: var(--card2); border: 1px solid var(--border); padding: 4px 10px; border-radius: 99px; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+  .tag button { background: none; border: none; color: #fca5a5; cursor: pointer; font-weight: bold; padding: 0; }
+  code { background: var(--bg); padding: 2px 6px; border-radius: 5px; font-size: 12px; color: #7dd3fc; }
+  .sched-preview { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 13px; color: var(--accent); }
+</style>
+</head>
+<body>
+
+<!-- 1. Setup Wizard -->
+<div id="view-setup" class="center-wrap hidden">
+  <div class="auth-card">
+    <div class="logo">🛡️ FnVault 首次初始化</div>
+    <div class="sub">设置统一主密码（同时用于登录后台与 AES-256-GCM 端到端加密），并配置后端 WebDAV 与备份目录。初始化会自动预建 16×16（256 个）分片目录并在过程界面实时展示进度。</div>
+
+    <label>主密码（用于后台登录 + 备份数据加密，请妥善保管）</label>
+    <input id="setup-pw" type="password" placeholder="至少 6 位强密码">
+    <label>确认主密码</label>
+    <input id="setup-pw2" type="password" placeholder="再次输入主密码">
+
+    <label>后端 WebDAV 仓库地址</label>
+    <input id="setup-url" type="text" placeholder="http://127.0.0.1:5245/fnvault_repo">
+    <div class="row">
+      <div><label>后端 WebDAV 用户名</label><input id="setup-buser" type="text"></div>
+      <div><label>后端 WebDAV 密码（留空则沿用环境变量默认值）</label><input id="setup-bpass" type="password"></div>
+    </div>
+
+    <label>选择要备份的目录（可稍后在后台随时修改）</label>
+    <div id="setup-fs" class="fs-box">加载目录中...</div>
+
+    <div class="row">
+      <div><label>对外只读 WebDAV 用户名（留空即本机匿名）</label><input id="setup-wuser" type="text" value=""></div>
+      <div><label>对外只读 WebDAV 密码（可选）</label><input id="setup-wpass" type="password" placeholder="留空即本机匿名"></div>
+    </div>
+
+    <div style="margin-top:18px; display:flex; justify-content:flex-end;">
+      <button id="btn-setup" class="btn btn-primary" onclick="submitSetup()">初始化并进入进度监控</button>
+    </div>
+    <div id="setup-msg" class="alert"></div>
+  </div>
+</div>
+
+<!-- 2. Login Screen -->
+<div id="view-login" class="center-wrap hidden">
+  <div class="auth-card" style="max-width:420px;">
+    <div class="logo">🔐 FnVault 解锁登录</div>
+    <div class="sub" id="login-hint">请输入仓库主密码以登录控制台并解锁加密备份库。</div>
+    <label>仓库主密码</label>
+    <input id="login-pw" type="password" placeholder="输入主密码" onkeydown="if(event.key==='Enter')submitLogin()">
+    <div style="margin-top:16px;">
+      <button id="btn-login" class="btn btn-primary" style="width:100%; justify-content:center;" onclick="submitLogin()">验证密码并进入</button>
+    </div>
+    <div id="login-msg" class="alert"></div>
+  </div>
+</div>
+
+<!-- 3. Dedicated Initialization / 16x16 Layout Migration Screen -->
+<div id="view-init-progress" class="center-wrap hidden">
+  <div class="auth-card" style="max-width:780px;">
+    <div class="logo">⚙️ <span id="init-title">正在初始化 16×16 加密仓库...</span></div>
+    <div class="sub" id="init-phase">准备中，请保持页面打开（初始化/无损迁移完成后将自动进入主控制台，后续重启无需再次初始化）</div>
+
+    <div style="display:flex; justify-content:space-between; font-size:13px; color:var(--muted);">
+      <span>进度：<b style="color:var(--text)" id="init-pct">0.0%</b> (<span id="init-counts">0 / 0</span>)</span>
+      <span>速率：<b style="color:var(--accent)" id="init-speed">-</b></span>
+    </div>
+    <div class="prog-track"><div id="init-bar" class="prog-fill" style="width:0%"></div></div>
+
+    <div class="grid" style="margin-bottom:12px;">
+      <div class="card" style="margin:0; padding:12px;"><div class="stat-label">已用时间</div><div class="stat-val" style="font-size:18px;" id="init-elapsed">00:00:00</div></div>
+      <div class="card" style="margin:0; padding:12px;"><div class="stat-label">预计剩余时间 (ETA)</div><div class="stat-val" style="font-size:18px; color:var(--ok);" id="init-eta">计算中...</div></div>
+      <div class="card" style="margin:0; padding:12px;"><div class="stat-label">当前处理项</div><div style="font-size:12px; margin-top:6px; word-break:break-all;"><code id="init-cur">-</code></div></div>
+    </div>
+
+    <div id="init-err" class="alert"></div>
+    <label style="margin-top:8px;">实时初始化与迁移日志</label>
+    <div id="init-logs" class="log-box" style="max-height:300px;">等待日志输出...</div>
+  </div>
+</div>
+
+<!-- 4. Main App -->
+<div id="view-app" class="hidden">
+  <div class="topbar">
+    <div style="display:flex; align-items:center; gap:18px;">
+      <div class="logo" style="margin:0; font-size:18px;">🛡️ FnVault</div>
+      <div class="nav">
+        <button id="tab-dash" class="active" onclick="switchTab('dash')">概览与实时进度</button>
+        <button id="tab-targets" onclick="switchTab('targets')">☁️ 存储与镜像副本</button>
+        <button id="tab-cfg" onclick="switchTab('cfg')">备份目录与定时配置</button>
+        <button id="tab-snaps" onclick="switchTab('snaps')">快照与在线浏览</button>
+        <button id="tab-logs" onclick="switchTab('logs')">详细运行日志</button>
+      </div>
+    </div>
+    <button class="btn btn-secondary" style="padding:6px 12px; font-size:13px;" onclick="doLogout()">退出登录</button>
+  </div>
+
+  <div class="container">
+    <!-- Dashboard Tab -->
+    <div id="pane-dash">
+      <div id="offline-banner" class="card hidden" style="border-color: var(--warn); background: rgba(245,158,11,.10); padding:14px 16px;">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+          <div style="font-size:13px; color:#fde68a;">
+            ⚠️ <b>当前处于本地缓存离线登录模式</b>：存储后端暂时无法连接。您仍可查看<b>详细运行日志</b>、修改配置或切换主存储后端。
+          </div>
+          <button class="btn btn-primary" style="padding:6px 12px; font-size:13px;" onclick="reconnectVault()">🔄 重新连接主存储</button>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <button class="btn btn-primary" id="btn-backup" onclick="triggerAction('backup')">▶ 立即增量备份</button>
+        <button class="btn btn-secondary" onclick="triggerAction('sync-mirrors')">🔁 双向补齐全部数据</button>
+        <button class="btn btn-secondary" onclick="triggerAction('compact-indexes')">📦 合并碎片索引</button>
+        <button class="btn btn-secondary" onclick="triggerAction('sync')">↻ 同步远端索引</button>
+        <button class="btn btn-secondary" onclick="triggerAction('gc')">🧹 运行 GC 回收</button>
+        <button class="btn btn-secondary" onclick="triggerAction('verify?sample=1')">✔ 快速完整性校验 (1%)</button>
+      </div>
+      <div id="dash-msg" class="alert"></div>
+
+      <!-- Unified Real-Time Task Progress & ETA Panel -->
+      <div id="progress-card" class="card hidden" style="border-color: var(--accent);">
+        <h3>
+          <span>⚡ <span id="prog-title">任务运行中</span> — <span style="color:var(--accent)" id="prog-phase">-</span></span>
+          <span style="display:flex; gap:8px; align-items:center;">
+            <span class="badge badge-warn" id="prog-badge">运行中</span>
+            <button id="btn-cancel-task" class="btn btn-danger" style="padding:4px 12px; font-size:12px;" onclick="cancelRunningTask()">⏹ 停止当前任务</button>
+          </span>
+        </h3>
+        <div style="display:flex; justify-content:space-between; font-size:13px; color:var(--muted);">
+          <span>进度：<b style="color:var(--text)" id="prog-pct">0.0%</b>（<span id="prog-units">-</span>）</span>
+          <span>已耗时：<b style="color:var(--text)" id="prog-elapsed">00:00:00</b> &nbsp;|&nbsp; 预计剩余：<b style="color:var(--ok)" id="prog-eta">计算中...</b> &nbsp;|&nbsp; 速率：<b style="color:var(--accent)" id="prog-speed">-</b></span>
+        </div>
+        <div class="prog-track"><div id="prog-bar" class="prog-fill" style="width:0%"></div></div>
+        <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">当前处理：<code id="prog-path">-</code></div>
+
+        <div id="prog-backup-stats" class="grid" style="margin:0 0 12px;">
+          <div><div class="stat-label">扫描文件 / 总数</div><div class="stat-val" style="font-size:18px;" id="prog-files">0 / 0</div></div>
+          <div><div class="stat-label">极速跳过未变</div><div class="stat-val" style="font-size:18px; color:var(--ok)" id="prog-skip">0</div></div>
+          <div><div class="stat-label">文件级去重</div><div class="stat-val" style="font-size:18px; color:var(--accent)" id="prog-dedup">0</div></div>
+          <div><div class="stat-label">已落盘加密上传</div><div class="stat-val" style="font-size:18px;" id="prog-up">0 B</div></div>
+        </div>
+
+        <div style="font-size:12px; color:var(--muted); margin-bottom:4px;">最近实时日志：</div>
+        <div id="prog-mini-logs" class="log-box" style="max-height:170px;"></div>
+      </div>
+
+      <div id="last-task-card" class="card hidden" style="padding:12px 16px;">
+        <div style="font-size:13px;" id="last-task-text"></div>
+      </div>
+
+      <div class="grid">
+        <div class="card"><div class="stat-label">快照总数</div><div class="stat-val" id="st-snaps">-</div></div>
+        <div class="card"><div class="stat-label">唯一数据块 (去重后)</div><div class="stat-val" id="st-chunks">-</div></div>
+        <div class="card"><div class="stat-label">聚合加密大块 (16×16)</div><div class="stat-val" id="st-packs">-</div></div>
+        <div class="card"><div class="stat-label">去重后原始 / 云端实占</div><div class="stat-val" style="font-size:17px;" id="st-bytes">-</div></div>
+      </div>
+
+      <div class="card">
+        <h3><span>🌐 服务状态与只读虚拟 WebDAV</span><span class="badge badge-ok" id="layout-badge">16×16 分片格式就绪</span></h3>
+        <div style="font-size:13px; color:var(--muted); line-height:1.9;">
+          • 对外只读 WebDAV：<code id="info-webdav">-</code> &nbsp; | &nbsp; 认证：<code id="info-wuser">-</code>（统一目录 <code>/latest</code> 与 <code>/snapshots</code>，主存储故障时自动从已同步副本故障转移读取）<br>
+          • 当前主存储：<b style="color:var(--text)" id="info-primary-name">-</b>（<code id="info-backend">-</code>） &nbsp; | &nbsp; 定时备份：<code id="info-sched">-</code>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span>☁️ 主存储与镜像副本状态（单一仓库 · 逐字节一致）</span><button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="switchTab('targets')">管理 / 切换主存储 →</button></h3>
+        <div id="dash-targets-box" class="target-grid">加载中...</div>
+      </div>
+
+      <div class="card">
+        <h3>最近一次快照摘要</h3>
+        <div id="latest-snap-box" style="font-size:13px; color:var(--muted);">暂无备份快照，点击上方「立即增量备份」开始备份。</div>
+      </div>
+    </div>
+
+    <!-- Storage Targets Tab -->
+    <div id="pane-targets" class="hidden">
+      <div class="card">
+        <h3>
+          <span>☁️ 存储与多云镜像管理（单一逻辑仓库）</span>
+          <button class="btn btn-primary" style="padding:6px 12px; font-size:13px;" onclick="openTargetForm()">＋ 添加镜像存储</button>
+        </h3>
+        <div style="font-size:13px; color:var(--muted); margin-bottom:12px;">
+          • <b>元数据与数据解耦</b>：整个 FnVault 只有一个逻辑仓库。<b>主副本</b>持有最新权威元数据并承接写入，<b>无需拥有全量历史大块即可秒级切换</b>（切换前自动执行元数据一致性与分叉冲突校验）。<br>
+          • <b>数据面全节点自愈</b>：不可变加密大块按位置精准路由读取，后台自动在所有节点间<b>双向补齐缺失大块</b>，最终所有节点收敛为 100% 完整冗余。
+        </div>
+        <div id="targets-msg" class="alert"></div>
+        <div id="targets-list" class="target-grid">加载中...</div>
+      </div>
+
+      <!-- Metadata Conflict Resolution Panel -->
+      <div id="conflict-card" class="card hidden" style="border-color: var(--warn); background: rgba(245,158,11,.08);">
+        <h3>
+          <span>⚠️ 检测到元数据冲突：切主前请先解决冲突</span>
+          <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="closeConflictCard()">取消</button>
+        </h3>
+        <div id="conflict-desc" style="font-size:13px; color:#fde68a; margin-bottom:10px;"></div>
+        <div id="conflict-diff" style="font-size:12px; color:var(--muted); margin-bottom:14px; line-height:1.8;"></div>
+        <div id="conflict-actions" style="display:flex; gap:8px; flex-wrap:wrap;"></div>
+      </div>
+
+      <div id="target-form-card" class="card hidden" style="border-color: var(--accent);">
+        <h3>
+          <span id="tf-title">添加新的存储后端</span>
+          <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="closeTargetForm()">取消</button>
+        </h3>
+
+        <div class="preset-bar">
+          <button type="button" class="btn btn-secondary" onclick="applyTargetPreset('webdav')">🌐 远程 WebDAV 存储</button>
+          <button type="button" class="btn btn-secondary" onclick="applyTargetPreset('local')">📁 本机目录 / 远程挂载（/remotes）</button>
+        </div>
+
+        <input id="tf-id" type="hidden">
+        <div class="row">
+          <div>
+            <label>显示名称（同时作为只读 WebDAV <code>/targets/名称/</code> 目录名）</label>
+            <input id="tf-name" type="text" placeholder="例如：主网盘 / 本地挂载盘">
+          </div>
+          <div>
+            <label>存储类型</label>
+            <select id="tf-kind" onchange="updateTargetFormFields()">
+              <option value="webdav">远程 WebDAV</option>
+              <option value="local">本机目录 / 远程挂载</option>
+            </select>
+          </div>
+          <div>
+            <label>上传并发数</label>
+            <input id="tf-conc" type="number" min="1" max="16" value="2">
+          </div>
+        </div>
+
+        <!-- Local / Mounted Remote Picker -->
+        <div id="tf-local-picker" class="hidden" style="margin-top:10px;">
+          <label>选择宿主机挂载到容器 <code>/remotes</code> 下的目录（点击「选为备份目录」会自动追加 <code>/fnvault_repo</code>）：</label>
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+            <span style="font-size:12px; color:var(--muted);">当前浏览：<code id="rem-cur">/remotes</code></span>
+            <span style="display:flex; gap:6px;">
+              <button type="button" class="btn btn-secondary" style="padding:3px 9px; font-size:12px;" id="rem-up" onclick="remGoParent()">⬆ 上级</button>
+              <button type="button" class="btn btn-secondary" style="padding:3px 9px; font-size:12px;" onclick="loadRemotes('')">刷新目录</button>
+            </span>
+          </div>
+          <div id="tf-remotes-box" class="fs-box" style="max-height:190px;">加载中...</div>
+        </div>
+
+        <label id="tf-url-label">WebDAV 地址 / 目录路径</label>
+        <input id="tf-url" type="text" placeholder="http://127.0.0.1:5245/fnvault_repo">
+
+        <div id="tf-webdav-fields" class="row hidden">
+          <div><label>WebDAV 用户名</label><input id="tf-user" type="text"></div>
+          <div><label>WebDAV 密码（编辑时留空保持原值）</label><input id="tf-pass" type="password"></div>
+        </div>
+
+        <div class="row" style="margin-top:12px; align-items:center;">
+          <label style="margin:0; display:flex; align-items:center; gap:8px; cursor:pointer; color:var(--text);">
+            <input id="tf-enabled" type="checkbox" checked> 启用此存储后端（参与自动/手动增量备份）
+          </label>
+        </div>
+
+        <div style="margin-top:16px; display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn btn-secondary" onclick="closeTargetForm()">取消</button>
+          <button type="button" class="btn btn-primary" onclick="saveTarget()">💾 保存存储后端</button>
+        </div>
+        <div id="tf-msg" class="alert"></div>
+      </div>
+    </div>
+
+    <!-- Config Tab -->
+    <div id="pane-cfg" class="hidden">
+      <div class="card">
+        <h3>📂 选择需要备份的 NAS 用户与目录</h3>
+        <div style="font-size:12px; color:var(--muted); margin-bottom:10px;">浏览宿主机只读挂载的源目录（<code>/source</code>，按飞牛用户名分目录存放，如 <code>p/</code>、<code>b/</code>），可直接勾选整个用户目录或进入用户目录细选子文件夹，备份和 WebDAV 中将自动按 <code>用户名/目录名</code> 结构组织：</div>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+          <div>当前路径：<code id="fs-cur">/source</code></div>
+          <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" id="fs-up" onclick="fsGoParent()">⬆ 上级目录</button>
+        </div>
+        <div id="cfg-fs" class="fs-box">加载中...</div>
+        <div style="margin-top:12px; font-size:13px; color:var(--muted);">已选备份目录：</div>
+        <div id="selected-sources" class="tag-list"></div>
+      </div>
+
+      <div class="card">
+        <h3>⏰ 定时自动备份设置</h3>
+        <div class="row">
+          <div>
+            <label>备份频率</label>
+            <select id="cfg-sched-mode" onchange="updateScheduleFields()">
+              <option value="daily">每天</option>
+              <option value="weekly">每周指定星期几</option>
+              <option value="monthly">每月指定日期</option>
+              <option value="disabled">关闭（仅手动备份）</option>
+            </select>
+          </div>
+          <div id="wrap-weekday" class="hidden">
+            <label>每周几执行</label>
+            <select id="cfg-sched-weekday" onchange="updateSchedulePreview()">
+              <option value="1">周一</option>
+              <option value="2">周二</option>
+              <option value="3">周三</option>
+              <option value="4">周四</option>
+              <option value="5">周五</option>
+              <option value="6">周六</option>
+              <option value="7">周日</option>
+            </select>
+          </div>
+          <div id="wrap-dom" class="hidden">
+            <label>每月几日执行</label>
+            <select id="cfg-sched-dom" onchange="updateSchedulePreview()"></select>
+          </div>
+          <div id="wrap-time">
+            <label>执行时间（北京时间）</label>
+            <input id="cfg-sched-time" type="time" value="03:00" onchange="updateSchedulePreview()">
+          </div>
+        </div>
+        <div class="sched-preview" id="sched-preview">当前计划：每天 03:00 自动执行增量备份</div>
+      </div>
+
+      <div class="card">
+        <h3>⚙️ 打包参数与排除规则</h3>
+        <div class="row">
+          <div>
+            <label>聚合大块目标大小（MiB，建议 32~64）</label>
+            <input id="cfg-pack-mb" type="number" min="4" max="256">
+          </div>
+          <div>
+            <label>上传并发数（建议 3~4）</label>
+            <input id="cfg-conc" type="number" min="1" max="16">
+          </div>
+        </div>
+        <label>排除规则（每行一条 Glob 规则，自动跳过不备份）</label>
+        <textarea id="cfg-excludes" rows="6"></textarea>
+      </div>
+
+      <div class="card">
+        <h3>🔗 对外只读 WebDAV 网关与快照保留策略</h3>
+        <div style="font-size:13px; color:var(--muted); margin-bottom:10px;">
+          存储后端地址、类型与主存储切换请前往 <a href="javascript:void(0)" onclick="switchTab('targets')">「☁️ 存储后端管理」</a> 统一配置。
+        </div>
+        <div class="row">
+          <div><label>对外 WebDAV 用户名（留空即本机匿名）</label><input id="cfg-wuser" type="text"></div>
+          <div><label>对外 WebDAV 密码（留空即本机匿名）</label><input id="cfg-wpass" type="password"></div>
+          <div><label>保留最近快照数</label><input id="cfg-klast" type="number" min="1"></div>
+          <div><label>每日保留数</label><input id="cfg-kdaily" type="number" min="0"></div>
+          <div><label>每周保留数</label><input id="cfg-kweekly" type="number" min="0"></div>
+          <div><label>每月保留数</label><input id="cfg-kmonthly" type="number" min="0"></div>
+        </div>
+        <div style="margin-top:16px; display:flex; justify-content:flex-end;">
+          <button class="btn btn-primary" onclick="saveConfig()">💾 保存全部配置</button>
+        </div>
+        <div id="cfg-msg" class="alert"></div>
+      </div>
+    </div>
+
+    <!-- Snapshots Tab -->
+    <div id="pane-snaps" class="hidden">
+      <div class="card">
+        <h3>
+          <span>📸 历史快照列表</span>
+          <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="loadSnapshots()">刷新</button>
+        </h3>
+        <table>
+          <thead><tr><th>创建时间</th><th>快照 ID</th><th>文件数</th><th>总大小</th><th>本次新增上传</th><th>WebDAV 路径</th><th>操作</th></tr></thead>
+          <tbody id="snap-tbody"></tbody>
+        </table>
+      </div>
+      <div id="tree-card" class="card hidden">
+        <h3><span>📁 快照文件浏览器：<code id="tree-title"></code></span><button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="treeGoUp()">⬆ 上级</button></h3>
+        <table>
+          <thead><tr><th>名称</th><th>类型</th><th>大小</th><th>分块数</th></tr></thead>
+          <tbody id="tree-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Logs Tab -->
+    <div id="pane-logs" class="hidden">
+      <div class="card">
+        <h3>
+          <span>📜 详细运行日志（每 2 秒自动刷新，持久化保存至 /data/fnvault.log）</span>
+          <span style="display:flex; gap:8px; align-items:center;">
+            <select id="log-filter" style="width:auto; padding:4px 8px; font-size:12px;" onchange="loadLogs()">
+              <option value="ALL">全部级别</option>
+              <option value="WARN">仅 WARN / ERROR</option>
+            </select>
+            <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="loadLogs()">刷新</button>
+          </span>
+        </h3>
+        <div id="log-box" class="log-box">加载中...</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let currentConfig = null;
+let selectedSources = [];
+let fsParent = null;
+let setupSelected = new Map();
+let browseSnapId = null;
+let browsePath = '';
+let pollTimer = null;
+let activeTab = 'dash';
+let cachedTargetsRaw = [];
+let remParent = null;
+let currentPrimaryId = 'primary';
+
+// Populate 1..31 day-of-month selector
+(() => {
+  const sel = $('cfg-sched-dom');
+  for (let d = 1; d <= 31; d++) {
+    const opt = document.createElement('option');
+    opt.value = String(d);
+    opt.textContent = `每月 ${d} 日`;
+    sel.appendChild(opt);
+  }
+})();
+
+function fmtBytes(b) {
+  if (!b) return '0 B';
+  const u = ['B','KiB','MiB','GiB','TiB'];
+  let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return b.toFixed(i === 0 ? 0 : 2) + ' ' + u[i];
+}
+
+function fmtDur(secs) {
+  if (secs === null || secs === undefined || !isFinite(secs) || secs < 0) return '计算中...';
+  secs = Math.round(secs);
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function escHtml(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function renderLogEntries(entries, filter='ALL') {
+  const filtered = filter === 'WARN'
+    ? entries.filter(e => e.level === 'WARN' || e.level === 'ERROR')
+    : entries;
+  if (!filtered.length) return '<div style="color:var(--muted);">暂无日志记录。</div>';
+  return filtered.map(e =>
+    `<div class="log-line"><span class="log-ts">${escHtml(e.ts)}</span><span class="log-${escHtml(e.level)}">[${escHtml(e.level)}]</span>${escHtml(e.msg)}</div>`
+  ).join('');
+}
+
+function showAlert(id, msg, ok=false) {
+  const el = $(id);
+  el.textContent = msg;
+  el.className = 'alert ' + (ok ? 'ok' : 'err');
+  if (ok) setTimeout(() => { el.className = 'alert'; }, 5000);
+}
+
+async function api(url, opts={}) {
+  const res = await fetch(url, { headers: {'Content-Type':'application/json'}, ...opts });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function startPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(async () => {
+    try {
+      if (!$('view-init-progress').classList.contains('hidden')) {
+        await pollInitProgress();
+      } else if (!$('view-app').classList.contains('hidden')) {
+        if (activeTab === 'dash') await loadDashboard();
+        if (activeTab === 'targets') await loadTargets(true);
+        if (activeTab === 'logs') await loadLogs();
+      }
+    } catch (e) {}
+  }, 2000);
+}
+
+async function boot() {
+  const st = await api('/api/auth/status');
+  $('view-setup').classList.add('hidden');
+  $('view-login').classList.add('hidden');
+  $('view-init-progress').classList.add('hidden');
+  $('view-app').classList.add('hidden');
+
+  if (!st.initialized && !st.initializing) {
+    $('view-setup').classList.remove('hidden');
+    $('setup-url').value = st.defaults.backend_url || 'http://127.0.0.1:5245/fnvault_repo';
+    $('setup-buser').value = st.defaults.backend_username || 'gdrive';
+    loadSetupFs();
+  } else if (!st.authenticated) {
+    $('view-login').classList.remove('hidden');
+    $('login-hint').textContent = st.initializing
+      ? '仓库正在执行 16×16 目录初始化/迁移，请输入主密码查看实时进度。'
+      : (st.unlocked ? '仓库已解锁运行中，请输入主密码进入控制台。' : '仓库当前已锁定，输入主密码后将同时登录后台并解锁 WebDAV 与定时备份。');
+    $('login-pw').focus();
+  } else if (st.initializing || !st.unlocked) {
+    $('view-init-progress').classList.remove('hidden');
+    await pollInitProgress();
+    startPolling();
+  } else {
+    $('view-app').classList.remove('hidden');
+    await loadDashboard();
+    startPolling();
+  }
+}
+
+async function pollInitProgress() {
+  const d = await api('/api/dashboard');
+  const t = d.task || {};
+  $('init-title').textContent = t.title || '正在初始化/升级仓库...';
+  $('init-phase').textContent = t.phase || '处理中...';
+  $('init-pct').textContent = (t.percent || 0).toFixed(1) + '%';
+  $('init-bar').style.width = Math.min(100, t.percent || 0) + '%';
+  $('init-counts').textContent = `${t.done_units || 0} / ${t.total_units || 0}`;
+  $('init-speed').textContent = t.speed_per_sec > 0 ? `${t.speed_per_sec.toFixed(1)} 项/秒` : '测速中...';
+  $('init-elapsed').textContent = fmtDur(t.elapsed_secs);
+  $('init-eta').textContent = fmtDur(t.eta_secs);
+  $('init-cur').textContent = t.current_item || '-';
+
+  const logBox = $('init-logs');
+  logBox.innerHTML = renderLogEntries(d.recent_logs || []);
+  logBox.scrollTop = logBox.scrollHeight;
+
+  if (t.last_error) {
+    showAlert('init-err', '初始化/迁移出错：' + t.last_error);
+  }
+  if (!d.initializing && d.unlocked) {
+    await boot();
+  }
+}
+
+async function loadSetupFs() {
+  try {
+    const d = await api('/api/fs/list');
+    const dirs = d.items.filter(i => i.is_dir);
+    $('setup-fs').innerHTML = dirs.length ? dirs.map(i => `
+      <label class="fs-item" style="margin:0; cursor:pointer; color:var(--text);">
+        <span><input type="checkbox" onchange="toggleSetupSrc('${i.name.replace(/'/g,"\\'")}','${i.path.replace(/'/g,"\\'")}',this.checked)"> 📁 ${escHtml(i.name)}</span>
+        <span style="color:var(--muted); font-size:12px;">${escHtml(i.path)}</span>
+      </label>`).join('') : '<div style="color:var(--muted);padding:8px;">源目录为空，可初始化后再配置</div>';
+  } catch (e) {
+    $('setup-fs').textContent = '无法读取源目录: ' + e.message;
+  }
+}
+
+function toggleSetupSrc(name, path, checked) {
+  if (checked) setupSelected.set(path, {name, path});
+  else setupSelected.delete(path);
+}
+
+async function submitSetup() {
+  const pw = $('setup-pw').value, pw2 = $('setup-pw2').value;
+  if (pw.length < 6) return showAlert('setup-msg', '主密码至少需要 6 位');
+  if (pw !== pw2) return showAlert('setup-msg', '两次输入的主密码不一致');
+  $('btn-setup').disabled = true;
+  $('btn-setup').textContent = '⏳ 正在校验 WebDAV 并启动初始化...';
+  try {
+    await api('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({
+        password: pw,
+        backend_url: $('setup-url').value,
+        backend_username: $('setup-buser').value,
+        backend_password: $('setup-bpass').value,
+        sources: Array.from(setupSelected.values()),
+        webdav_username: $('setup-wuser').value,
+        webdav_password: $('setup-wpass').value,
+      })
+    });
+    await boot();
+  } catch (e) {
+    showAlert('setup-msg', e.message);
+  } finally {
+    $('btn-setup').disabled = false;
+    $('btn-setup').textContent = '初始化并进入进度监控';
+  }
+}
+
+async function submitLogin() {
+  $('btn-login').disabled = true;
+  $('btn-login').textContent = '⏳ 正在验证主密码并解锁...';
+  try {
+    await api('/api/auth/login', { method:'POST', body: JSON.stringify({ password: $('login-pw').value }) });
+    $('login-pw').value = '';
+    await boot();
+  } catch (e) {
+    showAlert('login-msg', e.message);
+  } finally {
+    $('btn-login').disabled = false;
+    $('btn-login').textContent = '验证密码并进入';
+  }
+}
+
+async function doLogout() {
+  await api('/api/auth/logout', { method:'POST' });
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  await boot();
+}
+
+function switchTab(t) {
+  activeTab = t;
+  ['dash','targets','cfg','snaps','logs'].forEach(k => {
+    $('pane-' + k).classList.toggle('hidden', k !== t);
+    $('tab-' + k).classList.toggle('active', k === t);
+  });
+  if (t === 'dash') loadDashboard();
+  if (t === 'targets') loadTargets();
+  if (t === 'cfg') loadConfig();
+  if (t === 'snaps') loadSnapshots();
+  if (t === 'logs') loadLogs();
+}
+
+function kindBadge(t) {
+  const map = {
+    webdav: '🌐 远程 WebDAV',
+    local: '📁 本机 / 远程挂载',
+  };
+  const label = map[t.kind] || t.kind;
+  return `<span class="badge badge-info">${escHtml(label)}</span>`;
+}
+
+function renderTargetCard(t, showEdit) {
+  const roleBadge = t.is_primary
+    ? '<span class="badge badge-ok">⭐ 主副本（最新元数据）</span>'
+    : '<span class="badge badge-info">🪞 备份副本</span>';
+  const pct = (t.sync_percent || 0).toFixed(1);
+  const fullData = (t.total_packs || 0) === 0 || (t.synced_packs || 0) >= (t.total_packs || 0);
+  const statusBadge = !t.enabled && !t.is_primary
+    ? '<span class="badge badge-muted">已停用</span>'
+    : (fullData
+        ? '<span class="badge badge-ok">数据 100% 完整</span>'
+        : `<span class="badge badge-warn">数据待补齐 (${pct}%)</span>`);
+  const syncLine = `本节点已存数据 <b>${(t.synced_packs || 0).toLocaleString()} / ${(t.total_packs || 0).toLocaleString()}</b> 个加密大块（<b>${pct}%</b>）`;
+  const tid = escHtml(t.id);
+  const tname = escHtml(t.name);
+  const barHtml = `
+    <div class="prog-track" style="height:6px; margin:2px 0 4px;">
+      <div class="prog-fill" style="width:${Math.min(100, t.sync_percent || 0)}%"></div>
+    </div>`;
+  const actions = showEdit ? `
+    <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:4px;">
+      ${!fullData || !t.is_primary ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="syncMirror('${tid}',false)">🔁 补齐数据</button>` : ''}
+      ${!t.is_primary ? `<button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="preflightSetPrimary('${tid}','${tname}')">⭐ 设为主副本</button>` : ''}
+      ${t.is_primary && !t.online ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="reconnectVault()">🔄 重新连接</button>` : ''}
+      <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="editTarget('${tid}')">✎ 编辑</button>
+      ${!t.is_primary ? `<button class="btn btn-danger" style="padding:4px 10px; font-size:12px;" onclick="deleteTarget('${tid}','${tname}')">删除</button>` : ''}
+    </div>` : `
+    <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:2px;">
+      ${!fullData ? `<button class="btn btn-primary" style="padding:3px 9px; font-size:12px;" onclick="syncMirror('${tid}',false)">🔁 补齐数据</button>` : ''}
+      ${!t.is_primary ? `<button class="btn btn-secondary" style="padding:3px 9px; font-size:12px;" onclick="preflightSetPrimary('${tid}','${tname}')">⭐ 设为主副本</button>` : ''}
+    </div>`;
+  return `
+    <div class="target-card ${t.is_primary || t.enabled ? 'enabled' : ''}">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+        <b style="font-size:14px;">☁️ ${tname}</b>
+        <span style="display:flex; gap:4px;">${roleBadge}${statusBadge}</span>
+      </div>
+      <div>${kindBadge(t)}</div>
+      <div style="font-size:12px; color:var(--muted); word-break:break-all;">地址：<code>${escHtml(t.url)}</code></div>
+      <div style="font-size:12px; color:var(--muted);">${syncLine}</div>
+      ${barHtml}
+      ${actions}
+    </div>`;
+}
+
+function closeConflictCard() {
+  $('conflict-card').classList.add('hidden');
+}
+
+async function preflightSetPrimary(id, name) {
+  const alertId = activeTab === 'targets' ? 'targets-msg' : 'dash-msg';
+  showAlert(alertId, `正在对「${name}」执行元数据一致性与冲突预检（仅检查元数据，约 1~3 秒）...`, true);
+  try {
+    const pf = await api('/api/targets/' + encodeURIComponent(id) + '/preflight-primary');
+    if (pf.status === 'clean') {
+      if (!confirm(`${pf.message}\n\n确认立即将「${name}」设为主副本吗？`)) return;
+      await executeSetPrimary(id, name, 'auto');
+    } else {
+      switchTab('targets');
+      showConflictPanel(pf);
+    }
+  } catch (e) {
+    showAlert(alertId, e.message);
+  }
+}
+
+function showConflictPanel(pf) {
+  $('conflict-card').classList.remove('hidden');
+  $('conflict-desc').textContent = pf.message;
+  const pOnly = (pf.primary_only_snapshots || []).join(', ') || '无';
+  const tOnly = (pf.target_only_snapshots || []).join(', ') || '无';
+  $('conflict-diff').innerHTML = `
+    • 当前主副本（<b>${escHtml(pf.current_primary_name)}</b>）独有快照：<code>${escHtml(pOnly)}</code><br>
+    • 目标副本（<b>${escHtml(pf.target_name)}</b>）独有快照：<code>${escHtml(tOnly)}</code>`;
+  const tid = escHtml(pf.target_id);
+  const tname = escHtml(pf.target_name);
+  if (pf.status === 'conflict_different_repo') {
+    $('conflict-actions').innerHTML = `<button class="btn btn-secondary" onclick="closeConflictCard()">我明白了（更换空目录后再试）</button>`;
+  } else {
+    $('conflict-actions').innerHTML = `
+      <button class="btn btn-primary" onclick="executeSetPrimary('${tid}','${tname}','merge')">✨ 无损合并双方全部快照并切主（推荐）</button>
+      <button class="btn btn-secondary" onclick="executeSetPrimary('${tid}','${tname}','prefer_primary')">以当前主副本为准覆盖目标并切主</button>
+      <button class="btn btn-danger" onclick="executeSetPrimary('${tid}','${tname}','adopt_target')">以目标副本为准接管为主副本</button>`;
+  }
+  $('conflict-card').scrollIntoView({ behavior: 'smooth' });
+}
+
+async function executeSetPrimary(id, name, resolution) {
+  const alertId = activeTab === 'targets' ? 'targets-msg' : 'dash-msg';
+  try {
+    await api('/api/targets/' + encodeURIComponent(id) + '/set-primary', {
+      method: 'POST',
+      body: JSON.stringify({ resolution })
+    });
+    closeConflictCard();
+    showAlert(alertId, `元数据已对齐，「${name}」已成功切换为主副本！缺失的数据大块可随时点击「🔁 双向补齐全部数据」在后台自动补齐。`, true);
+    if (activeTab === 'targets') await loadTargets();
+    else await loadDashboard();
+  } catch (e) {
+    showAlert(alertId, e.message);
+  }
+}
+
+async function syncMirror(id, force) {
+  try {
+    const r = await api('/api/targets/' + encodeURIComponent(id) + '/sync' + (force ? '?force=1' : ''), { method: 'POST' });
+    showAlert(activeTab === 'targets' ? 'targets-msg' : 'dash-msg', r.message || '镜像同步已启动', true);
+    switchTab('dash');
+  } catch (e) {
+    showAlert(activeTab === 'targets' ? 'targets-msg' : 'dash-msg', e.message);
+  }
+}
+
+async function reconnectVault() {
+  try {
+    const r = await api('/api/actions/reconnect', { method: 'POST' });
+    showAlert(activeTab === 'targets' ? 'targets-msg' : 'dash-msg', r.message || '主存储已重连', true);
+    await loadDashboard();
+    if (activeTab === 'targets') await loadTargets();
+  } catch (e) {
+    showAlert(activeTab === 'targets' ? 'targets-msg' : 'dash-msg', e.message);
+  }
+}
+
+async function loadTargets(silent=false) {
+  try {
+    const d = await api('/api/targets');
+    cachedTargetsRaw = d.raw || [];
+    const list = d.targets || [];
+    $('targets-list').innerHTML = list.length
+      ? list.map(t => renderTargetCard(t, true)).join('')
+      : '<div style="color:var(--muted);">暂无存储后端</div>';
+  } catch (e) {
+    if (!silent) showAlert('targets-msg', e.message);
+  }
+}
+
+function openTargetForm() {
+  $('target-form-card').classList.remove('hidden');
+  $('tf-title').textContent = '添加新的存储后端';
+  $('tf-id').value = '';
+  $('tf-name').value = '';
+  $('tf-url').value = '';
+  $('tf-user').value = '';
+  $('tf-pass').value = '';
+  $('tf-conc').value = '2';
+  $('tf-enabled').checked = true;
+  applyTargetPreset('local');
+  $('target-form-card').scrollIntoView({ behavior: 'smooth' });
+}
+
+function closeTargetForm() {
+  $('target-form-card').classList.add('hidden');
+  $('tf-msg').className = 'alert';
+}
+
+function applyTargetPreset(preset) {
+  if (preset === 'local') {
+    $('tf-kind').value = 'local';
+    if (!$('tf-id').value && !$('tf-name').value) $('tf-name').value = '远程挂载盘';
+    $('tf-conc').value = '2';
+    updateTargetFormFields();
+    loadRemotes('');
+  } else {
+    $('tf-kind').value = 'webdav';
+    if (!$('tf-id').value && !$('tf-name').value) $('tf-name').value = 'WebDAV存储';
+    if (!$('tf-url').value.startsWith('http')) $('tf-url').value = 'http://127.0.0.1:5245/fnvault_repo';
+    $('tf-conc').value = '3';
+    updateTargetFormFields();
+  }
+}
+
+function updateTargetFormFields() {
+  const k = $('tf-kind').value;
+  $('tf-local-picker').classList.toggle('hidden', k !== 'local');
+  $('tf-webdav-fields').classList.toggle('hidden', k !== 'webdav');
+  if (k === 'local') {
+    $('tf-url-label').textContent = '本机 / 远程挂载目录路径（例如 /remotes/xxx/fnvault_repo）';
+    $('tf-url').placeholder = '/remotes/xxx/fnvault_repo';
+    loadRemotes('');
+  } else {
+    $('tf-url-label').textContent = '远程 WebDAV 地址（例如 http://127.0.0.1:5245/fnvault_repo）';
+    $('tf-url').placeholder = 'http://127.0.0.1:5245/fnvault_repo';
+  }
+}
+
+async function loadRemotes(path) {
+  try {
+    const d = await api('/api/remotes/list?path=' + encodeURIComponent(path));
+    $('rem-cur').textContent = d.current || '/remotes';
+    remParent = d.parent;
+    $('rem-up').disabled = !remParent;
+    if (d.hint) {
+      $('tf-remotes-box').innerHTML = `<div style="color:var(--warn); padding:8px;">${escHtml(d.hint)}</div>`;
+      return;
+    }
+    const dirs = (d.items || []).filter(i => i.is_dir);
+    $('tf-remotes-box').innerHTML = dirs.length ? dirs.map(i => {
+      const pEsc = i.path.replace(/'/g, "\\'");
+      return `
+        <div class="fs-item">
+          <a href="javascript:void(0)" onclick="loadRemotes('${pEsc}')">📁 ${escHtml(i.name)}</a>
+          <span style="display:flex; gap:6px; align-items:center;">
+            <span style="color:var(--muted); font-size:12px;">${escHtml(i.path)}</span>
+            <button type="button" class="btn btn-primary" style="padding:2px 8px; font-size:11px;" onclick="pickRemoteDir('${pEsc}')">选为备份盘</button>
+          </span>
+        </div>`;
+    }).join('') : '<div style="color:var(--muted); padding:8px;">该目录下无子文件夹（可直接点击上级或手动填写路径）</div>';
+  } catch (e) {
+    $('tf-remotes-box').innerHTML = `<div style="color:#fca5a5; padding:8px;">无法读取 /remotes: ${escHtml(e.message)}</div>`;
+  }
+}
+
+function remGoParent() { if (remParent) loadRemotes(remParent); }
+
+function pickRemoteDir(p) {
+  const clean = p.replace(/\/+$/, '');
+  $('tf-url').value = clean.endsWith('/fnvault_repo') ? clean : (clean + '/fnvault_repo');
+}
+
+function editTarget(id) {
+  const raw = cachedTargetsRaw.find(b => b.id === id);
+  if (!raw) return;
+  $('target-form-card').classList.remove('hidden');
+  $('tf-title').textContent = '编辑存储后端：' + raw.name;
+  $('tf-id').value = raw.id;
+  $('tf-name').value = raw.name;
+  $('tf-kind').value = raw.kind === 'local' ? 'local' : 'webdav';
+  $('tf-url').value = raw.url || '';
+  $('tf-user').value = raw.username || '';
+  $('tf-pass').value = '';
+  $('tf-conc').value = String(raw.concurrency || 2);
+  $('tf-enabled').checked = !!raw.enabled;
+  updateTargetFormFields();
+  $('target-form-card').scrollIntoView({ behavior: 'smooth' });
+}
+
+async function saveTarget() {
+  const payload = {
+    id: $('tf-id').value.trim(),
+    name: $('tf-name').value.trim(),
+    kind: $('tf-kind').value,
+    url: $('tf-url').value.trim(),
+    username: $('tf-user').value.trim(),
+    password: $('tf-pass').value,
+    enabled: $('tf-enabled').checked,
+    concurrency: Math.max(1, parseInt($('tf-conc').value || '2', 10)),
+  };
+  try {
+    await api('/api/targets', { method: 'POST', body: JSON.stringify(payload) });
+    closeTargetForm();
+    showAlert('targets-msg', `存储后端「${payload.name}」已保存！如需将主仓库数据复制到此副本，请点击「🔁 立即同步副本」。`, true);
+    await loadTargets();
+  } catch (e) {
+    showAlert('tf-msg', e.message);
+  }
+}
+
+async function deleteTarget(id, name) {
+  if (!confirm(`确定移除镜像副本「${name}」吗？（不会删除远端已有数据）`)) return;
+  try {
+    await api('/api/targets/' + encodeURIComponent(id), { method: 'DELETE' });
+    showAlert('targets-msg', `已移除「${name}」`, true);
+    await loadTargets();
+  } catch (e) {
+    showAlert('targets-msg', e.message);
+  }
+}
+
+async function loadDashboard() {
+  try {
+    const d = await api('/api/dashboard');
+    if (d.initializing || !d.unlocked) {
+      await boot();
+      return;
+    }
+    $('st-snaps').textContent = d.db_stats.total_snapshots;
+    $('st-chunks').textContent = d.db_stats.total_chunks.toLocaleString();
+    $('st-packs').textContent = d.db_stats.total_packs.toLocaleString();
+    $('st-bytes').textContent = fmtBytes(d.db_stats.total_raw_bytes) + ' / ' + fmtBytes(d.db_stats.total_stored_bytes);
+    $('info-webdav').textContent = 'http://' + d.webdav_listen + '/';
+    $('info-wuser').textContent = d.webdav_username ? d.webdav_username : '本机匿名（无需密码）';
+    currentPrimaryId = d.primary_target_id || 'primary';
+    $('info-primary-name').textContent = d.primary_target_name || '主存储';
+    $('info-backend').textContent = d.backend_url;
+    $('info-sched').textContent = d.schedule_summary || '已关闭';
+    $('offline-banner').classList.toggle('hidden', !d.offline_mode);
+    const lb = $('layout-badge');
+    if (d.offline_mode) {
+      lb.textContent = '主存储离线（本地缓存模式）';
+      lb.className = 'badge badge-warn';
+    } else {
+      lb.textContent = d.pack_layout >= 2 ? '16×16 分片格式就绪' : '旧版目录格式';
+      lb.className = 'badge badge-ok';
+    }
+
+    if (d.targets) {
+      $('dash-targets-box').innerHTML = d.targets.map(t => renderTargetCard(t, false)).join('');
+    }
+
+    const t = d.task || {};
+    $('progress-card').classList.toggle('hidden', !t.running);
+    $('btn-backup').disabled = !!t.running;
+
+    if (t.running) {
+      $('prog-title').textContent = t.title || '任务运行中';
+      $('prog-phase').textContent = t.phase || '-';
+      const canStop = t.task_type === 'backup' || t.task_type === 'mirror' || t.task_type === 'verify' || t.task_type === 'gc';
+      const cancelBtn = $('btn-cancel-task');
+      cancelBtn.classList.toggle('hidden', !canStop);
+      cancelBtn.disabled = !!t.cancelling;
+      cancelBtn.textContent = t.cancelling ? '⏳ 正在安全停止...' : '⏹ 停止当前任务';
+      $('prog-badge').textContent = t.cancelling ? '正在停止' : '运行中';
+      $('prog-pct').textContent = (t.percent || 0).toFixed(1) + '%';
+      $('prog-bar').style.width = Math.min(100, t.percent || 0) + '%';
+      $('prog-elapsed').textContent = fmtDur(t.elapsed_secs);
+      $('prog-eta').textContent = fmtDur(t.eta_secs);
+      $('prog-path').textContent = t.current_item || '-';
+
+      if (t.unit === 'bytes') {
+        $('prog-units').textContent = `${fmtBytes(t.done_units)} / ${fmtBytes(t.total_units)}`;
+        $('prog-speed').textContent = t.speed_per_sec > 0 ? `${fmtBytes(t.speed_per_sec)}/s` : '测速中...';
+      } else {
+        $('prog-units').textContent = `${t.done_units} / ${t.total_units} 项`;
+        $('prog-speed').textContent = t.speed_per_sec > 0 ? `${t.speed_per_sec.toFixed(1)} 项/秒` : '测速中...';
+      }
+
+      const isBackup = t.task_type === 'backup';
+      $('prog-backup-stats').classList.toggle('hidden', !isBackup);
+      if (isBackup) {
+        $('prog-files').textContent = `${t.scanned_files.toLocaleString()} / ${t.total_files.toLocaleString()}`;
+        $('prog-skip').textContent = t.skipped_files.toLocaleString();
+        $('prog-dedup').textContent = t.deduped_files.toLocaleString();
+        $('prog-up').textContent = `${fmtBytes(t.uploaded_stored_bytes)} (${t.uploaded_packs} 大块)`;
+      }
+
+      const mini = $('prog-mini-logs');
+      mini.innerHTML = renderLogEntries((d.recent_logs || []).slice(-12));
+      mini.scrollTop = mini.scrollHeight;
+      $('last-task-card').classList.add('hidden');
+    } else if (t.last_error || t.last_summary) {
+      $('last-task-card').classList.remove('hidden');
+      $('last-task-text').innerHTML = t.last_error
+        ? `<span style="color:#fca5a5;">❌ 上次任务失败：${escHtml(t.last_error)}</span>`
+        : `<span style="color:#86efac;">✅ 上次任务完成：${escHtml(t.last_summary)}</span>`;
+    } else {
+      $('last-task-card').classList.add('hidden');
+    }
+
+    if (d.latest_snapshot) {
+      const s = d.latest_snapshot.stats;
+      const dt = new Date(d.latest_snapshot.created_at * 1000).toLocaleString();
+      $('latest-snap-box').innerHTML = `
+        时间：<b>${dt}</b> &nbsp; | &nbsp; ID：<code>${d.latest_snapshot.id.slice(0,8)}</code> &nbsp; | &nbsp; 耗时：<b>${fmtDur(s.duration_ms/1000)}</b><br>
+        文件总数：<b>${s.total_files.toLocaleString()}</b>（极速跳过未变：<b>${s.skipped_unchanged_files.toLocaleString()}</b>，文件级去重：<b>${s.deduped_files.toLocaleString()}</b>）<br>
+        逻辑总大小：<b>${fmtBytes(s.total_bytes)}</b> &nbsp; | &nbsp; 本次新增加密上传：<b>${fmtBytes(s.new_stored_bytes)}</b>（${s.uploaded_packs} 个 Pack）`;
+    }
+  } catch (e) {}
+}
+
+async function triggerAction(act) {
+  try {
+    const r = await api('/api/actions/' + act, { method:'POST' });
+    showAlert('dash-msg', r.message || '操作已提交', true);
+    setTimeout(loadDashboard, 500);
+  } catch (e) {
+    showAlert('dash-msg', e.message);
+  }
+}
+
+async function cancelRunningTask() {
+  if (!confirm('确定要中途停止当前任务吗？（增量备份会自动保存已上传大块的断点索引，下次续传不浪费流量）')) return;
+  const btn = $('btn-cancel-task');
+  btn.disabled = true;
+  btn.textContent = '⏳ 正在安全停止...';
+  try {
+    const r = await api('/api/actions/cancel', { method:'POST' });
+    showAlert('dash-msg', r.message || '已发送停止信号', true);
+    setTimeout(loadDashboard, 400);
+  } catch (e) {
+    showAlert('dash-msg', e.message);
+    btn.disabled = false;
+    btn.textContent = '⏹ 停止当前任务';
+  }
+}
+
+function updateScheduleFields() {
+  const m = $('cfg-sched-mode').value;
+  $('wrap-weekday').classList.toggle('hidden', m !== 'weekly');
+  $('wrap-dom').classList.toggle('hidden', m !== 'monthly');
+  $('wrap-time').classList.toggle('hidden', m === 'disabled');
+  updateSchedulePreview();
+}
+
+function updateSchedulePreview() {
+  const m = $('cfg-sched-mode').value;
+  const t = $('cfg-sched-time').value || '03:00';
+  const wNames = {1:'周一',2:'周二',3:'周三',4:'周四',5:'周五',6:'周六',7:'周日'};
+  let txt = '已关闭定时备份（仅支持手动触发）';
+  if (m === 'daily') txt = `当前计划：每天 ${t} 自动执行增量备份`;
+  else if (m === 'weekly') txt = `当前计划：每${wNames[$('cfg-sched-weekday').value] || '周日'} ${t} 自动执行增量备份`;
+  else if (m === 'monthly') txt = `当前计划：每月 ${$('cfg-sched-dom').value} 日 ${t} 自动执行增量备份`;
+  $('sched-preview').textContent = txt;
+}
+
+async function loadConfig() {
+  const c = await api('/api/config');
+  currentConfig = c;
+  selectedSources = [...c.backup.sources];
+  renderSelectedSources();
+  await loadFs('');
+
+  $('cfg-sched-mode').value = c.schedule.mode || 'daily';
+  $('cfg-sched-time').value = c.schedule.time || '03:00';
+  $('cfg-sched-weekday').value = String(c.schedule.weekday || 7);
+  $('cfg-sched-dom').value = String(c.schedule.day_of_month || 1);
+  updateScheduleFields();
+
+  $('cfg-pack-mb').value = Math.round(c.backup.pack_target_size / (1024 * 1024));
+  $('cfg-conc').value = c.backend.concurrency;
+  $('cfg-excludes').value = (c.backup.excludes || []).join('\n');
+  $('cfg-wuser').value = c.webdav_server.username;
+  $('cfg-wpass').value = c.webdav_server.password;
+  $('cfg-klast').value = c.retention.keep_last;
+  $('cfg-kdaily').value = c.retention.keep_daily;
+  $('cfg-kweekly').value = c.retention.keep_weekly;
+  $('cfg-kmonthly').value = c.retention.keep_monthly;
+}
+
+async function loadFs(path) {
+  const d = await api('/api/fs/list?path=' + encodeURIComponent(path));
+  $('fs-cur').textContent = d.current;
+  fsParent = d.parent;
+  $('fs-up').disabled = !fsParent;
+  const rootPrefix = (d.root || '/source').replace(/\/+$/, '') + '/';
+  const chosen = new Set(selectedSources.map(s => s.path));
+  $('cfg-fs').innerHTML = d.items.filter(i => i.is_dir).map(i => {
+    const relName = i.path.startsWith(rootPrefix) ? i.path.slice(rootPrefix.length) : i.name;
+    const nameEsc = relName.replace(/'/g, "\\'");
+    const pathEsc = i.path.replace(/'/g, "\\'");
+    return `
+    <div class="fs-item">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <input type="checkbox" ${chosen.has(i.path)?'checked':''} onchange="toggleSrc('${nameEsc}','${pathEsc}',this.checked)">
+        <a href="javascript:void(0)" onclick="loadFs('${pathEsc}')">📁 ${escHtml(i.name)}</a>
+      </div>
+      <span style="color:var(--muted); font-size:12px;">备份路径：<code>${escHtml(relName)}</code></span>
+    </div>`;
+  }).join('') || '<div style="color:var(--muted); padding:8px;">此目录下无子文件夹</div>';
+}
+
+function fsGoParent() { if (fsParent) loadFs(fsParent); }
+
+function toggleSrc(name, path, checked) {
+  selectedSources = selectedSources.filter(s => s.path !== path);
+  if (checked) selectedSources.push({ name, path });
+  renderSelectedSources();
+}
+
+function renderSelectedSources() {
+  $('selected-sources').innerHTML = selectedSources.length
+    ? selectedSources.map(s => `<span class="tag">📁 ${escHtml(s.name)} <span style="color:var(--muted)">(${escHtml(s.path)})</span> <button onclick="toggleSrc('','${s.path.replace(/'/g,"\\'")}',false)">×</button></span>`).join('')
+    : '<span style="color:var(--warn); font-size:12px;">尚未选择任何备份目录</span>';
+}
+
+async function saveConfig() {
+  if (!currentConfig) return;
+  const cfg = JSON.parse(JSON.stringify(currentConfig));
+  cfg.backup.sources = selectedSources;
+  cfg.backup.excludes = $('cfg-excludes').value.split('\n').map(s => s.trim()).filter(Boolean);
+  cfg.backup.pack_target_size = Math.max(4, parseInt($('cfg-pack-mb').value || '64', 10)) * 1024 * 1024;
+  cfg.backend.concurrency = Math.max(1, parseInt($('cfg-conc').value || '4', 10));
+  cfg.webdav_server.username = $('cfg-wuser').value.trim();
+  cfg.webdav_server.password = $('cfg-wpass').value;
+  cfg.schedule.mode = $('cfg-sched-mode').value;
+  cfg.schedule.time = $('cfg-sched-time').value || '03:00';
+  cfg.schedule.weekday = parseInt($('cfg-sched-weekday').value || '7', 10);
+  cfg.schedule.day_of_month = parseInt($('cfg-sched-dom').value || '1', 10);
+  cfg.retention.keep_last = parseInt($('cfg-klast').value || '3', 10);
+  cfg.retention.keep_daily = parseInt($('cfg-kdaily').value || '7', 10);
+  cfg.retention.keep_weekly = parseInt($('cfg-kweekly').value || '4', 10);
+  cfg.retention.keep_monthly = parseInt($('cfg-kmonthly').value || '6', 10);
+  try {
+    await api('/api/config', { method:'POST', body: JSON.stringify(cfg) });
+    showAlert('cfg-msg', '配置已保存并热生效！', true);
+  } catch (e) {
+    showAlert('cfg-msg', e.message);
+  }
+}
+
+async function loadSnapshots() {
+  const d = await api('/api/snapshots');
+  $('snap-tbody').innerHTML = d.snapshots.length ? d.snapshots.map(s => `
+    <tr>
+      <td>${escHtml(s.created_at_str)}</td>
+      <td><code>${escHtml(s.id.slice(0,8))}</code></td>
+      <td>${s.stats.total_files.toLocaleString()}</td>
+      <td>${fmtBytes(s.stats.total_bytes)}</td>
+      <td>${fmtBytes(s.stats.new_stored_bytes)} (${s.stats.uploaded_packs} packs)</td>
+      <td><code>${escHtml(s.webdav_path)}</code></td>
+      <td><button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="openTree('${s.id}','')">浏览文件</button></td>
+    </tr>`).join('') : '<tr><td colspan="7" style="color:var(--muted);">暂无备份快照</td></tr>';
+}
+
+async function openTree(snapId, path) {
+  browseSnapId = snapId; browsePath = path;
+  $('tree-card').classList.remove('hidden');
+  $('tree-title').textContent = snapId.slice(0,8) + ':/' + path;
+  const d = await api('/api/snapshots/' + snapId + '/tree?path=' + encodeURIComponent(path));
+  $('tree-tbody').innerHTML = d.entries.map(e => {
+    const next = path ? path + '/' + e.name : e.name;
+    const label = e.kind === 'Dir'
+      ? `<a href="javascript:void(0)" onclick="openTree('${snapId}','${next.replace(/'/g,"\\'")}')">📁 ${escHtml(e.name)}</a>`
+      : `📄 ${escHtml(e.name)}`;
+    return `<tr><td>${label}</td><td>${e.kind}</td><td>${e.kind==='Dir'?'-':fmtBytes(e.size)}</td><td>${e.chunks||'-'}</td></tr>`;
+  }).join('') || '<tr><td colspan="4" style="color:var(--muted);">空目录</td></tr>';
+}
+
+function treeGoUp() {
+  if (!browseSnapId || !browsePath) return;
+  const parts = browsePath.split('/'); parts.pop();
+  openTree(browseSnapId, parts.join('/'));
+}
+
+async function loadLogs() {
+  const d = await api('/api/logs');
+  const box = $('log-box');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  box.innerHTML = renderLogEntries(d.entries || [], $('log-filter').value);
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+boot();
+</script>
+</body>
+</html>

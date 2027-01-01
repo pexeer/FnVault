@@ -1,0 +1,22 @@
+services:
+  fnvault:
+    # 自动适配 x86_64 (linux/amd64) 与 ARM64 (linux/arm64)
+    # 也可替换为你的阿里云 ACR 镜像地址实现国内直连拉取：
+    # image: registry.cn-hangzhou.aliyuncs.com/<your-namespace>/fnvault:latest
+    image: ghcr.io/pexeer/fnvault:latest
+    container_name: fnvault
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - TZ=Asia/Shanghai
+      - RUST_LOG=info
+      - FNVAULT_CONFIG=/data/config.toml
+      - FNVAULT_UI_ADDR=[::]:8090
+      - FNVAULT_WEBDAV_ADDR=127.0.0.1:5246
+      - FNVAULT_SOURCE_ROOT=/users
+    volumes:
+      # FnVault 本地配置、SQLite 状态库与 Pack 缓存目录
+      - ./data:/data
+      # 按用户目录只读挂载 NAS 数据（可按需增删用户，均只读 :ro）
+      - /vol1/1000:/users/user1:ro
+      # - /vol1/1001:/users/user2:ro
