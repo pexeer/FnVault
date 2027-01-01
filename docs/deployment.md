@@ -8,6 +8,8 @@
 
 FnVault 官方镜像 `ghcr.io/pexeer/fnvault:latest` 为 OCI 多架构镜像，自动支持 **`linux/amd64`** 与 **`linux/arm64`**。无论当前使用 x86 NAS 还是未来更换 ARM NAS，均使用完全相同的 `docker-compose.yml`。
 
+> **国内裸机免代理拉取提示**：如果重装系统后尚未配置代理、直连 `ghcr.io` 出现连接重置，可直接将镜像地址替换为南京大学开源镜像站的 GHCR 反代地址 `ghcr.nju.edu.cn/pexeer/fnvault:latest`（自动同步双架构）。
+
 在飞牛 **Docker → Compose → 新增项目** 中粘贴以下配置：
 
 ```yaml

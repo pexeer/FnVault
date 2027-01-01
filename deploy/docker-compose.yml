@@ -1,6 +1,7 @@
 services:
   fnvault:
     # 官方多架构镜像，自动适配 x86_64 (linux/amd64) 与 ARM64 (linux/arm64)
+    # 国内网络免代理直连也可使用南大 GHCR 镜像源：ghcr.nju.edu.cn/pexeer/fnvault:latest
     image: ghcr.io/pexeer/fnvault:latest
     container_name: fnvault
     restart: unless-stopped
