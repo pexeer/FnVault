@@ -40,6 +40,129 @@ pub fn legacy_pack_rel_path(pack_id: &Hash32) -> String {
     format!("packs/{}/{}.pack", &h[0..2], h)
 }
 
+/// Reusable helper that pre-creates all base + 16×16 shard directories (`packs/0/0`..`packs/f/f`)
+/// on ANY storage backend (Primary or Replica), skipping already existing directories and supporting cancel.
+pub async fn precreate_16x16_pack_dirs(
+    backend: Arc<dyn StorageBackend>,
+    monitor: Option<&TaskMonitor>,
+    logs: Option<&LogBus>,
+) -> Result<(usize, usize)> {
+    let log_info = |msg: String| {
+        if let Some(b) = logs {
+            b.info(msg);
+        } else {
+            info!("{}", msg);
+        }
+    };
+
+    backend.ensure_dir("packs").await?;
+    backend.ensure_dir("indexes").await?;
+    backend.ensure_dir("snapshots").await?;
+    backend.ensure_dir("locks").await?;
+
+    let top_entries = backend.list_dir("packs").await?;
+    let existing_l1: HashSet<String> = top_entries
+        .iter()
+        .filter(|e| e.is_dir && e.name.len() == 1)
+        .map(|e| e.name.clone())
+        .collect();
+
+    let mut created_dirs = 0usize;
+    let mut skipped_dirs = 0usize;
+
+    for c in HEX_CHARS {
+        if monitor.map(|m| m.is_cancelled()).unwrap_or(false) {
+            return Err(VaultError::Cancelled);
+        }
+        let name = c.to_string();
+        let rel = format!("packs/{}", name);
+        if existing_l1.contains(&name) {
+            skipped_dirs += 1;
+        } else {
+            backend.ensure_dir(&rel).await?;
+            created_dirs += 1;
+            log_info(format!("已创建一级分片目录 {}", rel));
+        }
+        if let Some(m) = monitor {
+            m.advance(1, Some(rel));
+        }
+    }
+
+    // Use moderate concurrency (4) to avoid triggering WebDAV gateway directory-cache races
+    let dir_concurrency = 4usize;
+    for c1 in HEX_CHARS {
+        if monitor.map(|m| m.is_cancelled()).unwrap_or(false) {
+            return Err(VaultError::Cancelled);
+        }
+        let l1 = format!("packs/{}", c1);
+        let existing_l2: HashSet<String> = if existing_l1.contains(&c1.to_string()) {
+            backend
+                .list_dir(&l1)
+                .await?
+                .into_iter()
+                .filter(|e| e.is_dir && e.name.len() == 1)
+                .map(|e| e.name)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        // Ensure L1 directory is cached in backend's ensured_dirs before spawning concurrent L2 tasks
+        // so already-existing L1 dirs don't trigger concurrent MKCOL 423 Locked races on WebDAV gateways.
+        if existing_l2.len() < 16 {
+            backend.ensure_dir(&l1).await?;
+        }
+
+        let mut tasks = JoinSet::new();
+        let mut batch_created = 0usize;
+        for c2 in HEX_CHARS {
+            let s2 = c2.to_string();
+            let rel = format!("packs/{}/{}", c1, c2);
+            if existing_l2.contains(&s2) {
+                skipped_dirs += 1;
+                if let Some(m) = monitor {
+                    m.advance(1, Some(rel));
+                }
+                continue;
+            }
+            while tasks.len() >= dir_concurrency {
+                if let Some(res) = tasks.join_next().await {
+                    let done_rel =
+                        res.map_err(|e| VaultError::Storage(format!("mkcol task panic: {}", e)))??;
+                    created_dirs += 1;
+                    batch_created += 1;
+                    if let Some(m) = monitor {
+                        m.advance(1, Some(done_rel));
+                    }
+                }
+            }
+            let b = backend.clone();
+            tasks.spawn(async move {
+                b.ensure_dir(&rel).await?;
+                Ok::<String, VaultError>(rel)
+            });
+        }
+        while let Some(res) = tasks.join_next().await {
+            let done_rel =
+                res.map_err(|e| VaultError::Storage(format!("mkcol task panic: {}", e)))??;
+            created_dirs += 1;
+            batch_created += 1;
+            if let Some(m) = monitor {
+                m.advance(1, Some(done_rel));
+            }
+        }
+        log_info(format!(
+            "分片组 packs/{}/* 就绪（本组新建 {} 个，已跳过 {} 个；累计 {}/272）",
+            c1,
+            batch_created,
+            16 - batch_created,
+            created_dirs + skipped_dirs
+        ));
+    }
+
+    Ok((created_dirs, skipped_dirs))
+}
+
 pub fn index_rel_path(index_name: &str) -> String {
     format!("indexes/{}", index_name)
 }

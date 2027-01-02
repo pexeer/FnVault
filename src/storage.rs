@@ -120,14 +120,50 @@ pub struct WebDavBackend {
     logs: Option<Arc<LogBus>>,
 }
 
+fn format_err_detail(e: &VaultError) -> String {
+    match e {
+        VaultError::Http(req_err) => {
+            use std::error::Error;
+            let mut parts = vec![req_err.to_string()];
+            let mut cur = req_err.source();
+            while let Some(src) = cur {
+                parts.push(src.to_string());
+                cur = src.source();
+            }
+            parts.join(" -> ")
+        }
+        other => other.to_string(),
+    }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://[::1]")
+}
+
 impl WebDavBackend {
     pub fn new(cfg: &BackendConfig, logs: Option<Arc<LogBus>>) -> Result<Self> {
+        let is_loopback = is_loopback_url(&cfg.url);
         let mut builder = Client::builder()
             .timeout(Duration::from_secs(cfg.timeout_secs.max(600)))
             .connect_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Duration::from_secs(30))
             .pool_max_idle_per_host(cfg.concurrency.max(4) * 2);
-        if cfg.direct_no_proxy {
+        if !is_loopback {
+            builder = builder.tcp_keepalive(Duration::from_secs(30));
+        }
+        // reqwest 0.12 defaults Linux TCP_USER_TIMEOUT to 30s, which violently kills loopback/proxy
+        // 64 MiB PUT streams with ETIMEDOUT (os error 110) whenever OpenList/rclone pauses reading
+        // to flush a chunk upstream, triggering cascading WebDAV 423 Locked errors!
+        #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+        {
+            builder = builder.tcp_user_timeout(None);
+        }
+        if cfg.direct_no_proxy || is_loopback {
             builder = builder.no_proxy();
         }
         let client = builder.build()?;
@@ -206,6 +242,23 @@ impl WebDavBackend {
         }
     }
 
+    async fn evict_dir_cache(&self, rel_dir: &str) {
+        let clean = rel_dir.trim_matches('/');
+        let mut guard = self.ensured_dirs.write().await;
+        if clean.is_empty() {
+            guard.remove("");
+            return;
+        }
+        let mut acc = String::new();
+        for seg in clean.split('/').filter(|s| !s.is_empty()) {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            guard.remove(&acc);
+        }
+    }
+
     async fn mkcol_single(&self, rel_dir: &str) -> Result<()> {
         let norm = rel_dir.trim_matches('/').to_string();
         {
@@ -220,10 +273,11 @@ impl WebDavBackend {
             let method = Method::from_bytes(b"MKCOL").unwrap();
             let resp = self.apply_auth(self.client.request(method, &url)).send().await?;
             let status = resp.status();
+            // RFC 4918: 201 Created = created, 405/301 = already exists.
+            // 409 Conflict means a parent collection is missing (or cache stale) — NEVER treat as success!
             if status.is_success()
                 || status == StatusCode::METHOD_NOT_ALLOWED
                 || status == StatusCode::MOVED_PERMANENTLY
-                || status == StatusCode::CONFLICT
             {
                 Ok(())
             } else {
@@ -279,16 +333,28 @@ impl WebDavBackend {
                         return Err(e);
                     }
                     let is_locked = matches!(&e, VaultError::Storage(m) if m.contains("423"));
+                    let is_missing_parent = matches!(&e, VaultError::Storage(m) if m.contains("409") || m.contains("404"));
                     let backoff = compute_backoff(attempt, is_locked);
                     self.log_warn(format!(
                         "PUT {} 遇到可恢复错误（第 {}/{} 次）: {}，退避 {:.1}s 后核验并重试...",
                         rel_path,
                         attempt,
                         max_attempts,
-                        e,
+                        format_err_detail(&e),
                         backoff.as_secs_f64()
                     ));
                     tokio::time::sleep(backoff).await;
+                    // On 409 Conflict / 404 Not Found, evict dir cache and explicitly recreate parent dirs
+                    // (heals both uninitialized replicas and OpenList directory cache races!)
+                    if is_missing_parent {
+                        if let Some((parent, _)) = rel_path.trim_start_matches('/').rsplit_once('/') {
+                            self.evict_dir_cache(parent).await;
+                            let _ = self.ensure_dir(parent).await;
+                        } else {
+                            self.evict_dir_cache("").await;
+                            let _ = self.ensure_dir("").await;
+                        }
+                    }
                     if let Ok(Some(sz)) = self.head_size(rel_path).await {
                         if sz == expected_len {
                             self.log_warn(format!(

@@ -160,6 +160,10 @@ pub struct TaskSnapshot {
     pub uploaded_raw_bytes: u64,
     pub uploaded_stored_bytes: u64,
     pub uploaded_packs: u64,
+    /// Total real physical network bytes uploaded across Primary + all synced replicas
+    pub physical_uploaded_bytes: u64,
+    /// Real aggregate physical network upload speed (bytes/sec) across all active clouds
+    pub physical_speed_per_sec: f64,
     pub last_error: Option<String>,
     pub last_summary: Option<String>,
 }
@@ -178,6 +182,9 @@ struct TaskInner {
     /// Sliding window samples (Instant, done_units) for accurate smoothed speed & ETA
     samples: VecDeque<(Instant, u64)>,
     ewma_speed: f64,
+    /// Sliding window samples (Instant, physical_uploaded_bytes) for real multi-cloud network speed
+    phys_samples: VecDeque<(Instant, u64)>,
+    ewma_phys_speed: f64,
     // Backup counters
     total_files: u64,
     scanned_files: u64,
@@ -187,6 +194,7 @@ struct TaskInner {
     uploaded_raw_bytes: u64,
     uploaded_stored_bytes: u64,
     uploaded_packs: u64,
+    physical_uploaded_bytes: u64,
     last_error: Option<String>,
     last_summary: Option<String>,
 }
@@ -206,6 +214,8 @@ impl Default for TaskInner {
             total_units: 0,
             samples: VecDeque::new(),
             ewma_speed: 0.0,
+            phys_samples: VecDeque::new(),
+            ewma_phys_speed: 0.0,
             total_files: 0,
             scanned_files: 0,
             skipped_files: 0,
@@ -214,6 +224,7 @@ impl Default for TaskInner {
             uploaded_raw_bytes: 0,
             uploaded_stored_bytes: 0,
             uploaded_packs: 0,
+            physical_uploaded_bytes: 0,
             last_error: None,
             last_summary: None,
         }
@@ -317,8 +328,13 @@ impl TaskMonitor {
         g.samples.clear();
         g.samples.push_back((now, 0));
         g.ewma_speed = 0.0;
+        g.phys_samples.clear();
+        g.phys_samples.push_back((now, 0));
+        g.ewma_phys_speed = 0.0;
+        g.physical_uploaded_bytes = 0;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_backup_counters(
         &self,
         scanned_files: u64,
@@ -326,6 +342,7 @@ impl TaskMonitor {
         deduped_files: u64,
         uploaded_raw_bytes: u64,
         uploaded_stored_bytes: u64,
+        physical_uploaded_bytes: u64,
         uploaded_packs: u64,
         done_work_units: u64,
         current_item: Option<String>,
@@ -336,6 +353,7 @@ impl TaskMonitor {
         g.deduped_files = deduped_files;
         g.uploaded_raw_bytes = uploaded_raw_bytes;
         g.uploaded_stored_bytes = uploaded_stored_bytes;
+        g.physical_uploaded_bytes = physical_uploaded_bytes;
         g.uploaded_packs = uploaded_packs;
         if done_work_units >= g.done_units {
             g.done_units = done_work_units;
@@ -374,6 +392,33 @@ impl TaskMonitor {
                         g.ewma_speed = window_speed;
                     } else {
                         g.ewma_speed = g.ewma_speed * 0.65 + window_speed * 0.35;
+                    }
+                }
+            }
+
+            // Track real aggregate physical network upload speed across all clouds (60s window)
+            if g.physical_uploaded_bytes > 0 {
+                g.phys_samples.push_back((now, g.physical_uploaded_bytes));
+                while g.phys_samples.len() > 2 {
+                    if let Some((oldest_t, _)) = g.phys_samples.front() {
+                        if now.duration_since(*oldest_t).as_secs() > 60 {
+                            g.phys_samples.pop_front();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if let (Some((t0, v0)), Some((t1, v1))) =
+                    (g.phys_samples.front(), g.phys_samples.back())
+                {
+                    let dt = t1.duration_since(*t0).as_secs_f64();
+                    if dt >= 0.5 && *v1 >= *v0 {
+                        let win_phys = (*v1 - *v0) as f64 / dt;
+                        if g.ewma_phys_speed <= 0.0 {
+                            g.ewma_phys_speed = win_phys;
+                        } else {
+                            g.ewma_phys_speed = g.ewma_phys_speed * 0.65 + win_phys * 0.35;
+                        }
                     }
                 }
             }
@@ -468,6 +513,14 @@ impl TaskMonitor {
             None
         };
 
+        let phys_speed = if g.ewma_phys_speed > 0.0 {
+            g.ewma_phys_speed
+        } else if phase_elapsed > 0.5 && g.physical_uploaded_bytes > 0 {
+            g.physical_uploaded_bytes as f64 / phase_elapsed
+        } else {
+            0.0
+        };
+
         TaskSnapshot {
             running: g.running,
             cancelling: g.running && self.cancel_flag.load(Ordering::SeqCst),
@@ -490,6 +543,8 @@ impl TaskMonitor {
             uploaded_raw_bytes: g.uploaded_raw_bytes,
             uploaded_stored_bytes: g.uploaded_stored_bytes,
             uploaded_packs: g.uploaded_packs,
+            physical_uploaded_bytes: g.physical_uploaded_bytes,
+            physical_speed_per_sec: phys_speed,
             last_error: g.last_error.clone(),
             last_summary: g.last_summary.clone(),
         }

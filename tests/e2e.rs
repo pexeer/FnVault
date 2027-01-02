@@ -1323,6 +1323,78 @@ async fn test_offline_local_cache_login_when_primary_unreachable() {
         .any(|v| v.as_str().unwrap_or("").contains("离线登录")));
 }
 
+/// Tests backpressured synchronous multi-cloud fan-out during backup + per-replica fault circuit breaking:
+/// - Healthy Mirror A receives 100% of packs straight from RAM alongside Primary (0 cloud re-reads).
+/// - Broken/Unmounted Mirror B (`guard_unmounted=true` without sentinel) cleanly trips its circuit breaker
+///   and is skipped without failing Primary or Healthy Mirror A!
+#[tokio::test]
+async fn test_sync_multi_cloud_fanout_and_fault_degradation() {
+    use fnvault::mirror::HotMirrorTarget;
+    use fnvault::storage::LocalFsBackend;
+
+    let src = TempDir::new().unwrap();
+    let cloud_primary = TempDir::new().unwrap();
+    let cloud_healthy = TempDir::new().unwrap();
+    let cloud_broken_parent = TempDir::new().unwrap();
+    let broken_path = cloud_broken_parent.path().join("unmounted_raid");
+    let data_dir = TempDir::new().unwrap();
+
+    // Generate genuinely incompressible pseudo-random data for multiple packs
+    let mut prng: u64 = 0x1234_5678_9abc_def0;
+    for idx in 0..4 {
+        let mut blob = vec![0u8; 512 * 1024];
+        for b in blob.iter_mut() {
+            prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *b = (prng >> 56) as u8;
+        }
+        std::fs::write(src.path().join(format!("file_{}.bin", idx)), &blob).unwrap();
+    }
+
+    let mut cfg = make_test_config(&src, &cloud_primary, &data_dir);
+    cfg.backup.pack_target_size = 600 * 1024;
+    let pw = "SyncFanoutFaultTest!";
+    let repo = Arc::new(Repository::init(&cfg, pw).await.unwrap());
+
+    let healthy_backend: Arc<dyn fnvault::storage::StorageBackend> =
+        Arc::new(LocalFsBackend::new(cloud_healthy.path().to_path_buf()));
+    let broken_backend: Arc<dyn fnvault::storage::StorageBackend> =
+        Arc::new(LocalFsBackend::new_with_options(broken_path.clone(), true, true));
+
+    let hm_healthy = HotMirrorTarget::new("healthy_m".into(), "百度网盘".into(), healthy_backend);
+    let hm_broken = HotMirrorTarget::new("broken_m".into(), "未挂载外置盘".into(), broken_backend);
+
+    let opts = BackupOptions {
+        hot_mirrors: vec![hm_healthy.clone(), hm_broken.clone()],
+        ..Default::default()
+    };
+
+    let snap = run_backup(repo.clone(), &cfg, opts).await.unwrap();
+    assert!(snap.stats.uploaded_packs >= 3);
+
+    // Healthy mirror must have received 100% of packs straight from RAM!
+    assert!(!hm_healthy.is_degraded());
+    assert_eq!(
+        hm_healthy
+            .succeeded_packs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        snap.stats.uploaded_packs
+    );
+    assert_eq!(
+        repo.db.count_live_packs_on_target("healthy_m").unwrap(),
+        snap.stats.uploaded_packs
+    );
+
+    // Broken/unmounted mirror must have tripped circuit breaker, written 0 bytes, and NOT failed backup!
+    assert!(hm_broken.is_degraded());
+    assert_eq!(
+        hm_broken
+            .succeeded_packs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert!(!broken_path.exists());
+}
+
 fn walk_local_files(root: &std::path::Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];

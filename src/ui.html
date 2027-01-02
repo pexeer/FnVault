@@ -736,6 +736,7 @@ function renderTargetCard(t, showEdit) {
     <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:4px;">
       ${(t.kind === 'local' && t.guard_unmounted && !t.mount_ready) ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="markTargetMounted('${tid}','${tname}')">🛡️ 确认磁盘已挂载</button>` : ''}
       ${!fullData || !t.is_primary ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="syncMirror('${tid}',false)">🔁 补齐数据</button>` : ''}
+      <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="initTargetLayout('${tid}','${tname}')">📁 初始化目录</button>
       ${!t.is_primary ? `<button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="preflightSetPrimary('${tid}','${tname}')">⭐ 设为主副本</button>` : ''}
       ${t.is_primary && !t.online ? `<button class="btn btn-primary" style="padding:4px 10px; font-size:12px;" onclick="reconnectVault()">🔄 重新连接</button><button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="initPrimaryVault()">🆕 初始化新仓库</button>` : ''}
       <button class="btn btn-secondary" style="padding:4px 10px; font-size:12px;" onclick="editTarget('${tid}')">✎ 编辑</button>
@@ -825,6 +826,18 @@ async function syncMirror(id, force) {
     switchTab('dash');
   } catch (e) {
     showAlert(activeTab === 'targets' ? 'targets-msg' : 'dash-msg', e.message);
+  }
+}
+
+async function initTargetLayout(id, name) {
+  if (!confirm(`确定为存储节点「${name}」初始化/修复 16×16 仓库目录结构与元数据吗？\n\n• 会自动补齐缺失的 config.enc、packs/0/0..f/f（共 272 个目录）及最新元数据\n• 已存在的目录与数据块会自动跳过，不会覆盖或删除已有数据`)) return;
+  const alertId = activeTab === 'targets' ? 'targets-msg' : 'dash-msg';
+  try {
+    const r = await api('/api/targets/' + encodeURIComponent(id) + '/init-layout', { method: 'POST' });
+    showAlert(alertId, r.message || '已启动节点目录初始化任务', true);
+    switchTab('dash');
+  } catch (e) {
+    showAlert(alertId, e.message);
   }
 }
 
@@ -1074,7 +1087,12 @@ async function loadDashboard() {
 
       if (t.unit === 'bytes') {
         $('prog-units').textContent = `${fmtBytes(t.done_units)} / ${fmtBytes(t.total_units)}`;
-        $('prog-speed').textContent = t.speed_per_sec > 0 ? `${fmtBytes(t.speed_per_sec)}/s` : '测速中...';
+        const isMultiCopy = (t.physical_uploaded_bytes || 0) > (t.uploaded_stored_bytes || 0);
+        if (isMultiCopy && (t.physical_speed_per_sec || 0) > 0) {
+          $('prog-speed').textContent = `${fmtBytes(t.physical_speed_per_sec)}/s（多云总上行） / 逻辑 ${fmtBytes(t.speed_per_sec)}/s`;
+        } else {
+          $('prog-speed').textContent = t.speed_per_sec > 0 ? `${fmtBytes(t.speed_per_sec)}/s` : '测速中...';
+        }
       } else {
         $('prog-units').textContent = `${t.done_units} / ${t.total_units} 项`;
         $('prog-speed').textContent = t.speed_per_sec > 0 ? `${t.speed_per_sec.toFixed(1)} 项/秒` : '测速中...';
@@ -1086,7 +1104,10 @@ async function loadDashboard() {
         $('prog-files').textContent = `${t.scanned_files.toLocaleString()} / ${t.total_files.toLocaleString()}`;
         $('prog-skip').textContent = t.skipped_files.toLocaleString();
         $('prog-dedup').textContent = t.deduped_files.toLocaleString();
-        $('prog-up').textContent = `${fmtBytes(t.uploaded_stored_bytes)} (${t.uploaded_packs} 大块)`;
+        const isMultiCopy = (t.physical_uploaded_bytes || 0) > (t.uploaded_stored_bytes || 0);
+        $('prog-up').textContent = isMultiCopy
+          ? `逻辑 ${fmtBytes(t.uploaded_stored_bytes)} / 实传 ${fmtBytes(t.physical_uploaded_bytes)} (${t.uploaded_packs} 大块)`
+          : `${fmtBytes(t.uploaded_stored_bytes)} (${t.uploaded_packs} 大块)`;
       }
 
       const mini = $('prog-mini-logs');

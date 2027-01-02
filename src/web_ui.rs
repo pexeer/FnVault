@@ -277,6 +277,7 @@ pub fn build_ui_router(state: DaemonState) -> Router {
         .route("/api/targets", get(api_list_targets).post(api_upsert_target))
         .route("/api/targets/:id", delete(api_delete_target))
         .route("/api/targets/:id/sync", post(api_sync_target))
+        .route("/api/targets/:id/init-layout", post(api_init_target_layout))
         .route("/api/targets/:id/mark-mounted", post(api_mark_target_mounted))
         .route("/api/targets/:id/preflight-primary", get(api_preflight_primary))
         .route("/api/targets/:id/set-primary", post(api_set_primary_target))
@@ -1397,6 +1398,184 @@ async fn api_sync_target(
     .into_response()
 }
 
+/// Initializes or repairs base dirs + config.enc + 16×16 shard directories + latest metadata on ANY storage node (Primary or Replica).
+async fn api_init_target_layout(
+    State(state): State<DaemonState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !state.verify_session(&headers) {
+        return unauthorized();
+    }
+    let Some(repo) = state.current_repo().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "主仓库当前离线，请先连接或初始化主存储"})),
+        )
+            .into_response();
+    };
+    let cfg = state.config.read().await.clone();
+    let Some(target) = cfg.backends.iter().find(|b| b.id == id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "未找到该存储节点"})),
+        )
+            .into_response();
+    };
+    if state.op_running.try_lock().is_err() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error": "已有备份、同步或初始化任务正在运行中"})),
+        )
+            .into_response();
+    }
+
+    let is_primary = id == cfg.effective_primary_id();
+    let tname = target.name.clone();
+    let st = state.clone();
+    st.monitor.start_task(
+        "mirror",
+        &format!("初始化节点「{}」的 16×16 仓库目录与元数据", tname),
+        "items",
+        277,
+    );
+    st.logs.info(format!(
+        "开始初始化存储节点「{}」（{}）的仓库目录结构（config.enc + 16×16 分片目录 + 最新元数据）...",
+        target.name, target.url
+    ));
+
+    tokio::spawn(async move {
+        let _guard = st.op_running.lock().await;
+        let target_backend =
+            match create_backend_with_logs(&target.to_backend_config(), Some(st.logs.clone())) {
+                Ok(b) => b,
+                Err(e) => {
+                    st.logs.error(format!("连接节点「{}」失败: {}", target.name, e));
+                    st.monitor.finish_err(e.to_string());
+                    return;
+                }
+            };
+
+        // 1. Align config.enc for replica nodes (safety check: refuse if different repo_id exists!)
+        if !is_primary {
+            match target_backend.get("config.enc").await {
+                Ok(existing_bytes) => {
+                    if let Ok(existing_rc) =
+                        serde_json::from_slice::<RepoConfigFile>(&existing_bytes)
+                    {
+                        if existing_rc.repo_id != repo.repo_config.repo_id {
+                            let msg = format!(
+                                "节点「{}」目录中已存在其他独立仓库（repo_id={} != 当前 {}），为防覆盖已中止！请更换空目录。",
+                                target.name, existing_rc.repo_id, repo.repo_config.repo_id
+                            );
+                            st.logs.error(&msg);
+                            st.monitor.finish_err(msg);
+                            return;
+                        }
+                    }
+                }
+                Err(VaultError::NotFound(_)) => {
+                    if let Ok(primary_cfg_bytes) = repo.backend.get("config.enc").await {
+                        if let Err(e) = target_backend.ensure_dir("").await {
+                            st.logs.error(format!("创建节点「{}」根目录失败: {}", target.name, e));
+                            st.monitor.finish_err(e.to_string());
+                            return;
+                        }
+                        if let Err(e) = target_backend.put("config.enc", primary_cfg_bytes).await {
+                            st.logs.error(format!("写入节点「{}」config.enc 失败: {}", target.name, e));
+                            st.monitor.finish_err(e.to_string());
+                            return;
+                        }
+                        st.logs.info(format!("节点「{}」已写入主仓库 config.enc", target.name));
+                    }
+                }
+                Err(e) => {
+                    st.logs.error(format!("检查节点「{}」config.enc 失败: {}", target.name, e));
+                    st.monitor.finish_err(e.to_string());
+                    return;
+                }
+            }
+        }
+
+        // 2. Pre-create all 16×16 pack shard directories (skips existing dirs cleanly)
+        st.monitor.set_phase(
+            &format!("初始化节点「{}」16×16 分片目录", target.name),
+            "items",
+            272,
+        );
+        let (created, skipped) = match crate::repo::precreate_16x16_pack_dirs(
+            target_backend.clone(),
+            Some(&st.monitor),
+            Some(&st.logs),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(VaultError::Cancelled) => {
+                st.monitor.finish_cancelled("用户已中止节点目录初始化");
+                return;
+            }
+            Err(e) => {
+                st.logs.error(format!("初始化节点「{}」16×16 目录失败: {}", target.name, e));
+                st.monitor.finish_err(e.to_string());
+                return;
+            }
+        };
+
+        // 3. For replicas, also sync latest snapshots & indexes metadata immediately
+        if !is_primary {
+            let primary_nb = match DaemonState::build_topology(&cfg, Some(st.logs.clone())) {
+                Ok((p, _)) => p,
+                Err(e) => {
+                    st.logs.error(format!("连接主节点失败: {}", e));
+                    st.monitor.finish_err(e.to_string());
+                    return;
+                }
+            };
+            let logs_opt = Some(st.logs.clone());
+            match sync_metadata_to_mirror(
+                &repo,
+                &primary_nb,
+                &target,
+                &target_backend,
+                Some(&st.monitor),
+                &logs_opt,
+            )
+            .await
+            {
+                Ok((idx_copied, snap_copied)) => {
+                    let msg = format!(
+                        "节点「{}」初始化完成！新建目录 {} 个、跳过 {} 个，同步索引 {} 个、快照 {} 个。",
+                        target.name, created, skipped, idx_copied, snap_copied
+                    );
+                    st.logs.info(&msg);
+                    st.monitor.finish_ok(msg);
+                }
+                Err(VaultError::Cancelled) => {
+                    st.monitor.finish_cancelled("用户已中止元数据同步");
+                }
+                Err(e) => {
+                    st.logs.error(format!("同步节点「{}」元数据失败: {}", target.name, e));
+                    st.monitor.finish_err(e.to_string());
+                }
+            }
+        } else {
+            let msg = format!(
+                "主节点「{}」16×16 目录完整性修复完成！补建缺失目录 {} 个、已就绪 {} 个。",
+                target.name, created, skipped
+            );
+            st.logs.info(&msg);
+            st.monitor.finish_ok(msg);
+        }
+    });
+
+    Json(serde_json::json!({
+        "ok": true,
+        "message": format!("已启动节点「{}」的 16×16 目录与元数据初始化任务，请在概览查看实时进度", tname)
+    }))
+    .into_response()
+}
+
 async fn api_action_sync_mirrors(State(state): State<DaemonState>, headers: HeaderMap) -> Response {
     if !state.verify_session(&headers) {
         return unauthorized();
@@ -1521,6 +1700,7 @@ pub async fn run_vault_backup_and_mirror(state: DaemonState, reason: &str) {
     };
 
     state.logs.info(format!("{}，开始写入主副本...", reason));
+    let hot_mirrors_ref = hot_mirrors.clone();
     let opts = BackupOptions {
         force_rehash: false,
         dry_run: false,
@@ -1532,19 +1712,33 @@ pub async fn run_vault_backup_and_mirror(state: DaemonState, reason: &str) {
 
     match run_backup(repo.clone(), &cfg, opts).await {
         Ok(snap) => {
-            let has_peers = cfg.backends.iter().any(|b| b.id != pid && b.enabled);
-            if has_peers && !state.monitor.is_cancelled() {
-                // Fast metadata sync to all mirrors first (~1s), then bidirectional pack healing
+            let degraded_ids: std::collections::HashSet<String> = hot_mirrors_ref
+                .iter()
+                .filter(|hm| hm.is_degraded())
+                .map(|hm| hm.id.clone())
+                .collect();
+            let degraded_names: Vec<String> = hot_mirrors_ref
+                .iter()
+                .filter(|hm| hm.is_degraded())
+                .map(|hm| hm.name.clone())
+                .collect();
+
+            let healthy_peers: Vec<_> = cfg
+                .backends
+                .iter()
+                .filter(|b| b.id != pid && b.enabled && !degraded_ids.contains(&b.id))
+                .cloned()
+                .collect();
+
+            if !healthy_peers.is_empty() && !state.monitor.is_cancelled() {
+                // Fast metadata sync to all healthy mirrors (~1-2s); packs were already streamed from RAM!
                 if let Some(fs) = state.failover.read().await.clone() {
                     let primary_nb = fs.primary().await;
-                    for t in &cfg.backends {
-                        if t.id == pid || !t.enabled {
-                            continue;
-                        }
+                    for t in &healthy_peers {
                         if let Ok(mb) =
                             create_backend_with_logs(&t.to_backend_config(), Some(state.logs.clone()))
                         {
-                            let _ = sync_metadata_to_mirror(
+                            if let Err(e) = sync_metadata_to_mirror(
                                 &repo,
                                 &primary_nb,
                                 t,
@@ -1552,15 +1746,41 @@ pub async fn run_vault_backup_and_mirror(state: DaemonState, reason: &str) {
                                 Some(&state.monitor),
                                 &Some(state.logs.clone()),
                             )
-                            .await;
+                            .await
+                            {
+                                state.logs.warn(format!(
+                                    "备份后同步元数据至「{}」失败（已跳过，稍后可手动补齐）: {}",
+                                    t.name, e
+                                ));
+                            }
                         }
                     }
                 }
-                state.logs.info(format!(
-                    "主副本快照 {} 提交成功，开始自动双向补齐各存储节点数据...",
-                    &snap.id[..8]
-                ));
-                heal_all_enabled_nodes(&state, repo).await;
+                // Only run full pack healing if there are actually missing packs on any healthy peer
+                let total_packs = repo.db.get_stats().map(|s| s.total_packs).unwrap_or(0);
+                let any_healthy_missing = healthy_peers.iter().any(|t| {
+                    repo.db
+                        .count_live_packs_on_target(&t.id)
+                        .unwrap_or(0)
+                        < total_packs
+                });
+                if any_healthy_missing && degraded_ids.is_empty() {
+                    state.logs.info(format!(
+                        "主副本快照 {} 提交成功，开始自动补齐剩余缺失大块...",
+                        &snap.id[..8]
+                    ));
+                    heal_all_enabled_nodes(&state, repo).await;
+                }
+            }
+
+            if !degraded_names.is_empty() {
+                let msg = format!(
+                    "备份完成（快照 {}），主副本及健康节点已落盘；故障节点 [{}] 已自动跳过（恢复后可点「补齐数据」）",
+                    &snap.id[..8],
+                    degraded_names.join("、")
+                );
+                state.logs.warn(&msg);
+                state.monitor.finish_ok(msg);
             }
         }
         Err(VaultError::Cancelled) => {}

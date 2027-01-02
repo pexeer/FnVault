@@ -50,6 +50,8 @@ struct UploadedPackResult {
     raw_bytes: u64,
     stored_bytes: u64,
     elapsed_secs: f64,
+    synced_mirrors: Vec<String>,
+    skipped_mirrors: Vec<String>,
 }
 
 struct PackPipeline {
@@ -71,6 +73,8 @@ struct PackPipeline {
     new_stored_bytes: u64,
     confirmed_uploaded_raw_bytes: u64,
     confirmed_uploaded_stored_bytes: u64,
+    confirmed_physical_uploaded_bytes: u64,
+    pipeline_started: Instant,
     deduped_work_bytes: u64,
     use_bytes_unit: bool,
     monitor: Option<Arc<TaskMonitor>>,
@@ -90,11 +94,18 @@ impl PackPipeline {
         hot_mirrors: Vec<HotMirrorTarget>,
         pack_cache: Option<Arc<PackCache>>,
     ) -> Self {
+        let concurrency = if hot_mirrors.is_empty() {
+            cfg.backend.concurrency.max(1)
+        } else {
+            // Backpressured multi-cloud fan-out: cap in-flight packs to 2 so all healthy clouds
+            // share uplink bandwidth evenly without starving high-RTT overseas peers or bloating RAM.
+            cfg.backend.concurrency.clamp(1, 2)
+        };
         Self {
             repo,
             pack_target_size: cfg.backup.pack_target_size,
             zstd_level: cfg.backup.zstd_level,
-            concurrency: cfg.backend.concurrency.max(1),
+            concurrency,
             checkpoint_packs: cfg.backup.checkpoint_packs.max(1),
             dry_run,
             current: None,
@@ -108,6 +119,8 @@ impl PackPipeline {
             new_stored_bytes: 0,
             confirmed_uploaded_raw_bytes: 0,
             confirmed_uploaded_stored_bytes: 0,
+            confirmed_physical_uploaded_bytes: 0,
+            pipeline_started: Instant::now(),
             deduped_work_bytes: 0,
             use_bytes_unit,
             monitor,
@@ -146,6 +159,7 @@ impl PackPipeline {
                 stats.deduped_files,
                 self.confirmed_uploaded_raw_bytes,
                 self.confirmed_uploaded_stored_bytes,
+                self.confirmed_physical_uploaded_bytes,
                 self.uploaded_packs,
                 done_units,
                 current_item,
@@ -228,37 +242,86 @@ impl PackPipeline {
         let (pack_id, bytes, indexed) = pb.finish()?;
         let stored_bytes = bytes.len() as u64;
         let entry_count = indexed.entries.len();
+        let pack_hex = hex_id(&pack_id);
         let rel = pack_rel_path(&pack_id);
         let backend = self.repo.backend.clone();
-
-        // Stage freshly built pack into local bounded PackCache so mirrors read from local disk (0 cloud re-download!)
-        if let Some(ref pc) = self.pack_cache {
-            pc.put(&hex_id(&pack_id), &bytes);
-        }
-
-        // Best-effort zero-download hot-push to online peer mirrors (non-blocking, bounded RAM)
-        if !self.hot_mirrors.is_empty() {
-            let shared = Arc::new(bytes.clone());
-            for hm in &self.hot_mirrors {
-                hm.try_push_pack(self.repo.db.clone(), rel.clone(), shared.clone());
-            }
-        }
+        let db = self.repo.db.clone();
+        let logs = self.logs.clone();
+        let mirrors = self.hot_mirrors.clone();
+        let pack_cache = self.pack_cache.clone();
 
         debug!(
-            "Dispatching pack {} ({:.2} MiB, {} chunks)",
-            &hex_id(&pack_id)[..12],
+            "Dispatching pack {} ({:.2} MiB, {} chunks, mirrors={})",
+            &pack_hex[..12],
             stored_bytes as f64 / (1024.0 * 1024.0),
-            entry_count
+            entry_count,
+            mirrors.len()
         );
 
         self.inflight.spawn(async move {
             let t0 = Instant::now();
-            backend.put(&rel, bytes).await?;
+            if mirrors.is_empty() {
+                if let Some(ref pc) = pack_cache {
+                    pc.put(&pack_hex, &bytes);
+                }
+                backend.put(&rel, bytes).await?;
+                return Ok(UploadedPackResult {
+                    indexed,
+                    raw_bytes,
+                    stored_bytes,
+                    elapsed_secs: t0.elapsed().as_secs_f64(),
+                    synced_mirrors: Vec::new(),
+                    skipped_mirrors: Vec::new(),
+                });
+            }
+
+            // Backpressured RAM fan-out: upload concurrently to Primary AND every healthy replica!
+            // If a replica is slow, we wait so all healthy clouds share bandwidth evenly and achieve
+            // 0 bytes of cloud re-download. If a replica definitively fails, its circuit breaker
+            // trips and skips it without failing Primary.
+            let shared = Arc::new(bytes);
+            let primary_fut = backend.put(&rel, (*shared).clone());
+
+            let mirror_futs = futures_util::future::join_all(mirrors.iter().map(|hm| {
+                let hm = hm.clone();
+                let db_c = db.clone();
+                let rel_c = rel.clone();
+                let data_c = shared.clone();
+                let logs_c = logs.clone();
+                async move {
+                    let ok = hm.push_pack_sync(&db_c, &rel_c, data_c, &logs_c).await;
+                    (hm.name.clone(), ok)
+                }
+            }));
+
+            let (primary_res, mirror_results) = tokio::join!(primary_fut, mirror_futs);
+            primary_res?;
+
+            let mut synced_mirrors = Vec::new();
+            let mut skipped_mirrors = Vec::new();
+            for (name, ok) in mirror_results {
+                if ok {
+                    synced_mirrors.push(name);
+                } else {
+                    skipped_mirrors.push(name);
+                }
+            }
+
+            // Only stage into local SSD PackCache when at least one replica failed/degraded;
+            // when all clouds succeeded directly from RAM, save 100% of local SSD cache writes!
+            if !skipped_mirrors.is_empty() {
+                if let Some(ref pc) = pack_cache {
+                    pc.put(&pack_hex, &shared);
+                }
+            }
+
             Ok(UploadedPackResult {
                 indexed,
                 raw_bytes,
                 stored_bytes,
                 elapsed_secs: t0.elapsed().as_secs_f64(),
+                synced_mirrors,
+                skipped_mirrors,
             })
         });
         Ok(())
@@ -280,22 +343,59 @@ impl PackPipeline {
             self.uploaded_packs += 1;
             self.confirmed_uploaded_raw_bytes += up.raw_bytes;
             self.confirmed_uploaded_stored_bytes += up.stored_bytes;
+            let copies = 1 + up.synced_mirrors.len() as u64;
+            let pack_phys_bytes = up.stored_bytes * copies;
+            self.confirmed_physical_uploaded_bytes += pack_phys_bytes;
 
             let pid_short = &hex_id(&up.indexed.pack_id)[..12];
-            let spd_mibs = if up.elapsed_secs > 0.01 {
-                (up.stored_bytes as f64 / (1024.0 * 1024.0)) / up.elapsed_secs
+            let total_elapsed = self.pipeline_started.elapsed().as_secs_f64().max(0.1);
+            let avg_phys_mibs =
+                (self.confirmed_physical_uploaded_bytes as f64 / (1024.0 * 1024.0)) / total_elapsed;
+            let mirror_tag = if !up.synced_mirrors.is_empty() && up.skipped_mirrors.is_empty() {
+                format!(" [同步双写: {} ✓]", up.synced_mirrors.join("、"))
+            } else if !up.synced_mirrors.is_empty() && !up.skipped_mirrors.is_empty() {
+                format!(
+                    " [同步双写: {} ✓ / 已跳过故障: {}]",
+                    up.synced_mirrors.join("、"),
+                    up.skipped_mirrors.join("、")
+                )
+            } else if !up.skipped_mirrors.is_empty() {
+                format!(" [已跳过故障副本: {}]", up.skipped_mirrors.join("、"))
             } else {
-                0.0
+                String::new()
+            };
+            let size_desc = if copies > 1 {
+                format!(
+                    "{:.2} MiB × {} 副本 = {:.2} MiB",
+                    up.stored_bytes as f64 / (1024.0 * 1024.0),
+                    copies,
+                    pack_phys_bytes as f64 / (1024.0 * 1024.0)
+                )
+            } else {
+                format!("{:.2} MiB", up.stored_bytes as f64 / (1024.0 * 1024.0))
+            };
+            let cum_desc = if self.confirmed_physical_uploaded_bytes > self.confirmed_uploaded_stored_bytes {
+                format!(
+                    "逻辑 {:.2} GiB / 实传 {:.2} GiB",
+                    self.confirmed_uploaded_stored_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    self.confirmed_physical_uploaded_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                )
+            } else {
+                format!(
+                    "{:.2} GiB",
+                    self.confirmed_uploaded_stored_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                )
             };
             self.log_info(format!(
-                "上传 Pack {} ({:.2} MiB, {} chunks) 完成，耗时 {:.1}s ({:.2} MiB/s) | 累计 {} 个大块 ({:.2} GiB)",
+                "上传 Pack {} ({}, {} chunks) 完成，耗时 {:.1}s | 真实总上传均速 {:.2} MiB/s{} | 累计 {} 个大块 ({})",
                 pid_short,
-                up.stored_bytes as f64 / (1024.0 * 1024.0),
+                size_desc,
                 up.indexed.entries.len(),
                 up.elapsed_secs,
-                spd_mibs,
+                avg_phys_mibs,
+                mirror_tag,
                 self.uploaded_packs,
-                self.confirmed_uploaded_stored_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                cum_desc
             ));
 
             self.unindexed_packs.push(up.indexed);

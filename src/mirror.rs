@@ -1184,20 +1184,29 @@ pub async fn heal_nodes_pack_fanout(
             return Err(VaultError::Cancelled);
         }
 
-        while let Some(res) = tasks.join_next().await {
-            if monitor.as_ref().map(|m| m.is_cancelled()).unwrap_or(false) {
-                tasks.abort_all();
-                while tasks.join_next().await.is_some() {}
-                let summary = format!(
-                    "一读多写补齐已被用户中途停止（已完成 {} 块 / 扇出 {} 次写入，下次自动断点续传）",
-                    report.copied_packs, report.fanout_writes
-                );
-                log_warn(&logs, &summary);
-                if let Some(ref m) = monitor {
-                    m.finish_cancelled(summary);
+        loop {
+            let next_res = loop {
+                if monitor.as_ref().map(|m| m.is_cancelled()).unwrap_or(false) {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    let summary = format!(
+                        "一读多写补齐已被用户中途停止（已完成 {} 块 / 扇出 {} 次写入，缓存命中 {} 次，下次自动断点续传）",
+                        report.copied_packs, report.fanout_writes, report.cache_hits
+                    );
+                    log_warn(&logs, &summary);
+                    if let Some(ref m) = monitor {
+                        m.finish_cancelled(summary);
+                    }
+                    return Err(VaultError::Cancelled);
                 }
-                return Err(VaultError::Cancelled);
-            }
+                tokio::select! {
+                    r = tasks.join_next() => break r,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+                }
+            };
+            let Some(res) = next_res else {
+                break;
+            };
             let done =
                 res.map_err(|e| VaultError::Storage(format!("fanout worker panic: {}", e)))??;
             for tid in &done.succeeded_ids {
@@ -1317,15 +1326,20 @@ pub async fn heal_target_data(
     .await
 }
 
-/// Best-effort non-blocking hot-push target passed into `BackupOptions` so newly built packs
-/// stream directly from RAM to online peer replicas (zero re-download from Primary!).
+/// Backpressured synchronous multi-cloud fan-out target passed into `BackupOptions`.
+/// Every freshly built 64 MiB pack in RAM is written concurrently to Primary AND all healthy
+/// peer replicas (zero cloud re-download!). If a replica is merely slow, the pipeline applies
+/// backpressure so all healthy clouds share uplink bandwidth evenly and finish together; if a
+/// replica hits a definitive failure (after retries or non-retryable auth/quota/mount error),
+/// its circuit breaker trips and it is cleanly skipped for the rest of this backup without
+/// blocking or failing Primary.
 #[derive(Clone)]
 pub struct HotMirrorTarget {
     pub id: String,
     pub name: String,
     pub backend: Arc<dyn StorageBackend>,
-    /// Bounded semaphore (2 permits) so slow/offline peers NEVER block Primary or bloat RAM
-    pub sem: Arc<tokio::sync::Semaphore>,
+    pub degraded: Arc<std::sync::atomic::AtomicBool>,
+    pub succeeded_packs: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl HotMirrorTarget {
@@ -1334,31 +1348,50 @@ impl HotMirrorTarget {
             id,
             name,
             backend,
-            sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            degraded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            succeeded_packs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
-    pub fn try_push_pack(&self, db: Arc<crate::db::StateDb>, rel: String, data: Arc<Vec<u8>>) {
-        let Ok(permit) = self.sem.clone().try_acquire_owned() else {
-            return;
-        };
-        let backend = self.backend.clone();
-        let id = self.id.clone();
-        let name = self.name.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let sz = data.len() as u64;
-            match backend.put(&rel, (*data).clone()).await {
-                Ok(()) => {
-                    let _ = db.mark_mirror_synced(&id, &rel, sz);
-                }
-                Err(e) => {
-                    warn!(
-                        "热镜像写入节点「{}」失败 ({})，将由数据补齐器自动追平: {}",
-                        name, rel, e
+    pub fn is_degraded(&self) -> bool {
+        self.degraded.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Synchronously writes `data` to this replica with fault-tolerant circuit breaking.
+    /// Returns `Ok(true)` if written successfully, `Ok(false)` if skipped/degraded.
+    pub async fn push_pack_sync(
+        &self,
+        db: &crate::db::StateDb,
+        rel: &str,
+        data: Arc<Vec<u8>>,
+        logs: &Option<Arc<LogBus>>,
+    ) -> bool {
+        if self.is_degraded() {
+            return false;
+        }
+        let sz = data.len() as u64;
+        match self.backend.put(rel, (*data).clone()).await {
+            Ok(()) => {
+                let _ = db.mark_mirror_synced(&self.id, rel, sz);
+                self.succeeded_packs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            Err(e) => {
+                let was_degraded = self
+                    .degraded
+                    .swap(true, std::sync::atomic::Ordering::SeqCst);
+                if !was_degraded {
+                    log_warn(
+                        logs,
+                        format!(
+                            "同步双写节点「{}」已确认故障（{}），本轮备份将自动熔断跳过该节点，不影响主副本和其他健康节点（恢复后可一键补齐）: {}",
+                            self.name, rel, e
+                        ),
                     );
                 }
+                false
             }
-        });
+        }
     }
 }
