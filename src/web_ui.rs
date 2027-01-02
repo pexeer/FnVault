@@ -1098,6 +1098,15 @@ async fn api_set_primary_target(
     if !state.verify_session(&headers) {
         return unauthorized();
     }
+    let Ok(_op_guard) = state.op_running.try_lock() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "当前有备份、同步或校验任务正在运行，请先点击「⏹ 停止当前任务」后再切换主副本！"
+            })),
+        )
+            .into_response();
+    };
     let resolution = body
         .map(|b| b.0.resolution)
         .filter(|s| !s.trim().is_empty())
