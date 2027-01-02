@@ -463,7 +463,7 @@ impl AppConfig {
         let mut cfg: AppConfig = toml::from_str(&raw)
             .map_err(|e| VaultError::Config(format!("invalid TOML in {}: {}", path.display(), e)))?;
 
-        // Allow env overrides for sensitive fields
+        // Allow env overrides for sensitive fields and container-managed listen addresses / roots
         if let Ok(v) = std::env::var("FNVAULT_BACKEND_PASSWORD") {
             if !v.is_empty() {
                 cfg.backend.password = v;
@@ -472,6 +472,21 @@ impl AppConfig {
         if let Ok(v) = std::env::var("FNVAULT_WEBDAV_PASSWORD") {
             if !v.is_empty() {
                 cfg.webdav_server.password = v;
+            }
+        }
+        if let Ok(v) = std::env::var("FNVAULT_UI_ADDR") {
+            if !v.trim().is_empty() {
+                cfg.web_ui.listen_addr = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("FNVAULT_WEBDAV_ADDR") {
+            if !v.trim().is_empty() {
+                cfg.webdav_server.listen_addr = v.trim().to_string();
+            }
+        }
+        if let Ok(v) = std::env::var("FNVAULT_SOURCE_ROOT") {
+            if !v.trim().is_empty() {
+                cfg.web_ui.source_root = PathBuf::from(v.trim());
             }
         }
         if cfg.backup.chunk_size < 64 * 1024 {
